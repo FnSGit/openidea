@@ -1046,6 +1046,44 @@ pub fn statement_refs(text: &str, method_name: &str) -> Vec<StatementRef> {
     parse_class(text).methods.into_iter().filter(|m| m.name.name == method_name).flat_map(|m| m.statements).collect()
 }
 
+/// A call made on a named object: the receiver's name and the method it
+/// calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallSite {
+    /// The name of the object the call is made on.
+    pub receiver: String,
+    /// The called method's name and where it is written.
+    pub method: Named,
+}
+
+/// The calls the file makes on a named object: `receiver.method(…)`.
+///
+/// Only a call on a plain name is reported: a call on an expression
+/// (`getDao().update(…)`) names no object the file declares, and a name the
+/// file does not declare is passed over by the caller, which resolves the
+/// receiver's type.
+pub fn calls(text: &str) -> Vec<CallSite> {
+    let toks = lex(text);
+    let mut positions = Positions::new(text);
+    let mut out: Vec<CallSite> = Vec::new();
+    for i in 0..toks.len() {
+        let receiver = &toks[i];
+        if receiver.kind != Kind::Ident {
+            continue;
+        }
+        if !toks.get(i + 1).is_some_and(|t| t.is('.')) {
+            continue;
+        }
+        let Some(method) = toks.get(i + 2).filter(|t| t.kind == Kind::Ident) else { continue };
+        if !toks.get(i + 3).is_some_and(|t| t.is('(')) {
+            continue;
+        }
+        let range = positions.range(method.start, method.end);
+        out.push(CallSite { receiver: receiver.text.clone(), method: Named { name: method.text.clone(), range } });
+    }
+    out
+}
+
 /// The statements the calls inside `lo..hi` name.
 ///
 /// The walk follows the method body in order: a declaration or an assignment
