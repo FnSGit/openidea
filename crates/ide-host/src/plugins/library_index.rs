@@ -245,9 +245,17 @@ impl LibraryIndexer {
         self.inner.read().cache_dir.join(format!("{}.json", artifact_key(&root.to_string_lossy())))
     }
 
-    /// Searches the last completed index without reading the disk or waiting
-    /// for a background refresh.
-    pub fn search_classpath_text(&self, root: &Path, query: &TextQuery, limit: u32) -> TextSearch {
+    /// Searches the last completed index without waiting for a scan. A cheap
+    /// resolution pass compares artifact stamps with the ones the last refresh
+    /// started from; a change schedules a background refresh, but the current
+    /// in-memory index is returned immediately.
+    pub fn search_classpath_text(
+        &self,
+        root: &Path,
+        query: &TextQuery,
+        limit: u32,
+        current_artifacts: impl FnOnce() -> Option<Vec<BuildArtifact>>,
+    ) -> TextSearch {
         if limit == 0 {
             return TextSearch::default();
         }
@@ -276,10 +284,26 @@ impl LibraryIndexer {
             let Some(state) = inner.projects.get_mut(root) else { return TextSearch::default() };
             state.last_used = used;
             let index = state.index.clone();
-            match_index(&index, matcher.as_ref(), limit)
+            let matches = match_index(&index, matcher.as_ref(), limit);
+            drop(inner);
+            if let Some(artifacts) = current_artifacts()
+                && self.stamps_changed(root, &artifacts)
+            {
+                let _ = self.refresh_artifacts(root, &artifacts);
+            }
+            matches
         };
         let limit_hit = matches.len() >= limit as usize;
         TextSearch { matches, limit_hit }
+    }
+
+    /// Cheap comparison of the current artifact stamps against the last refresh.
+    fn stamps_changed(&self, root: &Path, artifacts: &[BuildArtifact]) -> bool {
+        let current: Vec<ArtifactStamp> = artifacts
+            .iter()
+            .map(|a| ArtifactStamp { path: a.path.clone(), stamp: a.stamp.clone() })
+            .collect();
+        self.inner.read().projects.get(root).is_some_and(|s| s.requested != current)
     }
 }
 
