@@ -999,6 +999,26 @@ mod imp {
             })
             .map_err(error)
     }
+    pub fn build_artifacts(project: &ProjectRes) -> Result<Vec<BuildArtifact>, Error> {
+        wit::build::artifacts(project)
+            .map(|artifacts| artifacts.into_iter().map(|a| BuildArtifact { path: a.path, stamp: a.stamp }).collect())
+            .map_err(error)
+    }
+    pub fn build_artifact_entries(
+        project: &ProjectRes,
+        artifacts: &[String],
+        glob: &str,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, Error> {
+        wit::build::artifact_entries(project, artifacts, glob, limit)
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|e| ArtifactEntry { artifact_path: e.artifact_path, entry_path: e.entry_path, text: e.text })
+                    .collect()
+            })
+            .map_err(error)
+    }
     pub fn mcp_stdio_command() -> Option<Vec<String>> {
         wit::mcp::stdio_command()
     }
@@ -1329,6 +1349,27 @@ impl Project {
     /// trusted project.
     pub fn build_dependencies(&self, module: Option<&str>) -> Result<Vec<DependencyNode>, Error> {
         imp::build_dependencies(&self.inner, module)
+    }
+
+    /// The resolved binary dependency jars of this project and their freshness
+    /// fingerprints (API 1.20), as the IDE last resolved them: no build tool
+    /// runs. A flat list; see [`BuildArtifact`]. Requires `build.read` and a
+    /// trusted project.
+    pub fn build_artifacts(&self) -> Result<Vec<BuildArtifact>, Error> {
+        imp::build_artifacts(&self.inner)
+    }
+
+    /// The entries under the resolved artifacts `artifacts` whose entry path
+    /// matches `glob` (`**/*.xml`), at most `limit` of them (API 1.20). Only
+    /// artifacts [`Project::build_artifacts`] returned may be read; a binary
+    /// entry has no text. Requires `build.read` and a trusted project.
+    pub fn build_artifact_entries(
+        &self,
+        artifacts: &[String],
+        glob: &str,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, Error> {
+        imp::build_artifact_entries(&self.inner, artifacts, glob, limit)
     }
 
     /// Find in Files with unsaved text, project excludes, cancellation and a 10,000 match cap.

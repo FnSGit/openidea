@@ -972,6 +972,28 @@ pub struct DependencyNode {
     pub parent: Option<u32>,
 }
 
+/// A resolved binary dependency jar of a project and a cheap freshness
+/// fingerprint (API 1.20).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuildArtifact {
+    /// Absolute path of the jar.
+    pub path: String,
+    /// Cheap freshness fingerprint, currently `<mtime-ms>:<len>`.
+    pub stamp: String,
+}
+
+/// One entry of a resolved artifact (API 1.20).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactEntry {
+    /// The artifact the entry belongs to.
+    pub artifact_path: String,
+    /// Path of the entry inside the archive.
+    pub entry_path: String,
+    /// UTF-8 text when readable and within limits; `None` for binary or
+    /// oversized entries.
+    pub text: Option<String>,
+}
+
 /// Non-secret settings of a plugin-owned project database source (API 1.4).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]

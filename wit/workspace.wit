@@ -1,4 +1,4 @@
-package openidea:plugin@1.19.0;
+package openidea:plugin@1.20.0;
 
 interface workspace {
     use types.{error, location};
@@ -318,4 +318,41 @@ interface build {
     /// At most 100,000 nodes (else `failed`: ask for one module). Trusted
     /// projects only; requires `build.read`.
     dependencies: func(project: borrow<project>, module: option<string>) -> result<list<dependency-node>, error>;
+
+    /// A resolved binary dependency jar of the project and a cheap freshness
+    /// fingerprint (API 1.20).
+    record build-artifact {
+        /// Absolute path of the jar.
+        path: string,
+        /// Cheap freshness fingerprint, currently "<mtime-ms>:<len>".
+        stamp: string,
+    }
+
+    /// One entry of a resolved artifact (API 1.20).
+    record artifact-entry {
+        /// The artifact the entry belongs to.
+        artifact-path: string,
+        /// Path of the entry inside the archive.
+        entry-path: string,
+        /// UTF-8 text when readable and within limits; none for binary or
+        /// oversized entries.
+        text: option<string>,
+    }
+
+    /// The resolved binary dependency jars of the project and their freshness
+    /// fingerprints (API 1.20). No build tool runs; the jars are the ones the
+    /// IDE already resolved, without POMs, sources jars or classes
+    /// directories. Trusted projects only; requires `build.read`.
+    artifacts: func(project: borrow<project>) -> result<list<build-artifact>, error>;
+
+    /// The entries under the given resolved artifacts whose entry path matches
+    /// `glob` (`**/*.xml`), at most `limit` of them (API 1.20). Only artifacts
+    /// `artifacts` returned may be read. Trusted projects only; requires
+    /// `build.read`.
+    artifact-entries: func(
+        project: borrow<project>,
+        artifacts: list<string>,
+        glob: string,
+        limit: u32
+    ) -> result<list<artifact-entry>, error>;
 }

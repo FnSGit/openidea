@@ -1566,6 +1566,47 @@ impl build::Host for StoreData {
             })
             .map_err(to_wit))
     }
+
+    fn artifacts(&mut self, project: Resource<ProjectRes>) -> Fallible<Vec<build::BuildArtifact>> {
+        if let Err(e) = self.require(Capability::BuildRead) {
+            return Ok(Err(e));
+        }
+        let root = self.table.get(&project)?.root.clone();
+        Ok(self
+            .host
+            .build_artifacts(&root)
+            .map(|artifacts| {
+                artifacts.into_iter().map(|a| build::BuildArtifact { path: a.path, stamp: a.stamp }).collect()
+            })
+            .map_err(to_wit))
+    }
+
+    fn artifact_entries(
+        &mut self,
+        project: Resource<ProjectRes>,
+        artifacts: Vec<String>,
+        glob: String,
+        limit: u32,
+    ) -> Fallible<Vec<build::ArtifactEntry>> {
+        if let Err(e) = self.require(Capability::BuildRead) {
+            return Ok(Err(e));
+        }
+        let root = self.table.get(&project)?.root.clone();
+        Ok(self
+            .host
+            .build_artifact_entries(&root, &artifacts, &glob, limit as usize)
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|e| build::ArtifactEntry {
+                        artifact_path: e.artifact_path,
+                        entry_path: e.entry_path,
+                        text: e.text,
+                    })
+                    .collect()
+            })
+            .map_err(to_wit))
+    }
 }
 
 impl commit::Host for StoreData {

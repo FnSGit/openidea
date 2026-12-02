@@ -64,7 +64,7 @@ use views_bindings::exports::openidea::plugin::view_provider as wit_view;
 use views_bindings::openidea::plugin::view_types as wit_vt;
 
 /// The API version of the world above, `major.minor` of [`host_api`].
-pub const API_VERSION: &str = "1.19";
+pub const API_VERSION: &str = "1.20";
 const EPOCH_TICK: Duration = Duration::from_millis(10);
 pub(crate) const MAX_TEXT: usize = 1 << 20;
 /// The most text, and the most PNG bytes, `ui.read-clipboard` returns.
@@ -122,6 +122,22 @@ pub trait HostApi: Send + Sync {
     /// (of the module `module` only, when given), as the IDE last resolved it; never runs
     /// a build tool.
     fn build_dependencies(&self, root: &Path, module: Option<&str>) -> Result<Vec<crate::DependencyNode>, HostError>;
+    /// The resolved binary dependency jars of the project at `root` and their
+    /// freshness fingerprints (API 1.20); no build tool runs.
+    fn build_artifacts(&self, _root: &Path) -> Result<Vec<crate::BuildArtifact>, HostError> {
+        Ok(Vec::new())
+    }
+    /// The entries under the resolved artifacts `artifacts` whose entry path
+    /// matches `glob`, at most `limit` of them (API 1.20).
+    fn build_artifact_entries(
+        &self,
+        _root: &Path,
+        _artifacts: &[String],
+        _glob: &str,
+        _limit: usize,
+    ) -> Result<Vec<crate::ArtifactEntry>, HostError> {
+        Ok(Vec::new())
+    }
     /// Stdio argv only; no URL or bearer token.
     fn mcp_stdio_command(&self, client: &str) -> Option<Vec<String>>;
     /// What other plugins contributed to `point`, as (plugin id, JSON). Only the

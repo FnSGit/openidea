@@ -72,6 +72,17 @@ fn wit_package_engine_and_api_versions_agree() {
     }
     assert!(files > 1);
 }
+/// API 1.20 adds the controlled artifact access of the `build` interface:
+/// the resolved dependency jars of a project and the entries under them.
+#[test]
+fn api_120_adds_the_artifact_access_of_the_build_interface() {
+    assert_eq!(API_VERSION, "1.20");
+    let workspace = std::fs::read_to_string(repo().join("wit/workspace.wit")).unwrap();
+    assert!(workspace.contains("package openidea:plugin@1.20.0;"), "wit/workspace.wit is not API 1.20");
+    for declaration in ["record build-artifact", "record artifact-entry", "artifacts: func", "artifact-entries: func"] {
+        assert!(workspace.contains(declaration), "wit/workspace.wit does not declare `{declaration}`");
+    }
+}
 
 /// The SDK ships its own copy of `wit/` (it builds outside this repository);
 /// it must be the API this host implements.

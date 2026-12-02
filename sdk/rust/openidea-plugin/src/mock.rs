@@ -166,6 +166,8 @@ struct State {
     search: Option<SearchHandler>,
     commits: Vec<CommitInfo>,
     build_graph: Vec<DependencyNode>,
+    build_artifacts: Vec<BuildArtifact>,
+    artifact_entries: Vec<ArtifactEntry>,
     blame: BTreeMap<String, Vec<BlameLine>>,
     patch: Option<String>,
     restricted: bool,
@@ -334,6 +336,16 @@ impl MockHost {
     /// modules are the roots, every parent comes before its children.
     pub fn set_build_dependencies(&self, nodes: Vec<DependencyNode>) {
         self.state.borrow_mut().build_graph = nodes;
+    }
+    /// The project's resolved binary dependency jars, as the IDE would answer
+    /// `build_artifacts`.
+    pub fn set_build_artifacts(&self, artifacts: Vec<BuildArtifact>) {
+        self.state.borrow_mut().build_artifacts = artifacts;
+    }
+    /// The entries under the project's jars, as the IDE would answer
+    /// `build_artifact_entries`.
+    pub fn set_build_artifact_entries(&self, entries: Vec<ArtifactEntry>) {
+        self.state.borrow_mut().artifact_entries = entries;
     }
     /// Simulates Restricted Mode for new VCS read APIs.
     pub fn set_restricted(&self, restricted: bool) {
@@ -1010,6 +1022,38 @@ pub mod current {
 
     fn require(s: &State, cap: &str) -> Result<(), Error> {
         if s.capabilities.iter().any(|c| c == cap) { Ok(()) } else { Err(Error::Denied(cap.to_owned())) }
+    }
+
+    /// Whether an archive entry path matches a glob (`**/*.xml`): `**` spans
+    /// path segments, `*` and `?` stay inside one.
+    fn matches_glob(pattern: &str, path: &str) -> bool {
+        let pattern: Vec<&str> = pattern.split('/').collect();
+        let path: Vec<&str> = path.split('/').collect();
+        segments_match(&pattern, &path)
+    }
+
+    fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
+        match pattern.first() {
+            None => path.is_empty(),
+            Some(&"**") => {
+                segments_match(&pattern[1..], path) || (!path.is_empty() && segments_match(pattern, &path[1..]))
+            }
+            Some(one) => !path.is_empty() && segment_matches(one, path[0]) && segments_match(&pattern[1..], &path[1..]),
+        }
+    }
+
+    fn segment_matches(pattern: &str, text: &str) -> bool {
+        let pattern: Vec<char> = pattern.chars().collect();
+        let text: Vec<char> = text.chars().collect();
+        fn go(pattern: &[char], text: &[char]) -> bool {
+            match pattern.first() {
+                None => text.is_empty(),
+                Some('*') => go(&pattern[1..], text) || (!text.is_empty() && go(pattern, &text[1..])),
+                Some('?') => !text.is_empty() && go(&pattern[1..], &text[1..]),
+                Some(one) => !text.is_empty() && text[0] == *one && go(&pattern[1..], &text[1..]),
+            }
+        }
+        go(&pattern, &text)
     }
 
     /// `fs.read:<base>` (or `fs.write:<base>`) covers `<base>` itself and what is
@@ -2845,6 +2889,45 @@ pub mod current {
                 }
                 _ => Ok(out),
             }
+        })
+    }
+    /// The project's resolved binary dependency jars.
+    pub fn build_artifacts(_project: &ProjectRes) -> Result<Vec<BuildArtifact>, Error> {
+        with(|s| {
+            require(s, "build.read")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            Ok(s.build_artifacts.clone())
+        })
+    }
+    /// The entries of the given artifacts whose entry path matches `glob`, at
+    /// most `limit` of them.
+    pub fn build_artifact_entries(
+        _project: &ProjectRes,
+        artifacts: &[String],
+        glob: &str,
+        limit: u32,
+    ) -> Result<Vec<ArtifactEntry>, Error> {
+        with(|s| {
+            require(s, "build.read")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            let mut out: Vec<ArtifactEntry> = Vec::new();
+            for entry in &s.artifact_entries {
+                if out.len() >= limit as usize {
+                    break;
+                }
+                if !artifacts.iter().any(|a| a == &entry.artifact_path) {
+                    continue;
+                }
+                if !matches_glob(glob, &entry.entry_path) {
+                    continue;
+                }
+                out.push(entry.clone());
+            }
+            Ok(out)
         })
     }
     pub fn lsp_notify(_project: &ProjectRes, server: &str, method: &str, params: Option<&str>) -> Result<(), Error> {
