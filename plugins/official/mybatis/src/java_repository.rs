@@ -1069,12 +1069,24 @@ fn statements_in(
         scope.declare(param);
     }
     let mut blocks: Vec<Block> = Vec::new();
+    // The lambdas that are open: their parameters are in scope until their
+    // body ends.
+    let mut lambdas: Vec<(usize, Block)> = Vec::new();
     // The `=` tokens that initialize a declarator: they are not assignments.
     let mut declarator_equals: BTreeSet<usize> = BTreeSet::new();
     let mut out: Vec<StatementRef> = Vec::new();
     let mut i = lo;
     let mut at_start = true;
     while i < hi {
+        // A lambda that has ended gives the names around it back.
+        while let Some(end) = lambdas.last().map(|(end, _)| *end) {
+            if end > i {
+                break;
+            }
+            let (_, saved) = lambdas.pop().expect("the lambda is there");
+            scope.types = saved.0;
+            scope.consts = saved.1;
+        }
         let t = &toks[i];
         if t.kind == Kind::Punct {
             if t.is('{') {
@@ -1097,6 +1109,21 @@ fn statements_in(
                 i += 1;
                 continue;
             }
+        }
+        // A lambda: its parameters shadow the names around them.
+        if t.is('-')
+            && toks.get(i + 1).is_some_and(|n| n.is('>'))
+            && let Some(lambda) = lambda_at(toks, i, hi)
+        {
+            lambdas.push((lambda.body_end, (scope.types.clone(), scope.consts.clone())));
+            for name in &lambda.params {
+                scope.types.remove(name);
+                scope.consts.remove(name);
+            }
+            // The arrow itself says nothing; the body follows it.
+            i += 2;
+            at_start = false;
+            continue;
         }
         // A declaration at the start of a statement.
         if at_start && let Some(decl) = var_decls(toks, i, hi) {
@@ -1148,6 +1175,126 @@ fn statements_in(
         i += 1;
     }
     out
+}
+
+/// A lambda expression: the names its parameters bind, and where its body
+/// ends.
+struct Lambda {
+    /// The names the parameters bind.
+    params: Vec<String>,
+    /// The index of the token that ends the body.
+    body_end: usize,
+}
+
+/// The lambda whose arrow starts at `dash`, when the tokens around it spell
+/// one out.
+fn lambda_at(toks: &[Tok], dash: usize, hi: usize) -> Option<Lambda> {
+    let params = lambda_params(toks, dash)?;
+    let body_end = lambda_body_end(toks, dash + 2, hi);
+    Some(Lambda { params, body_end })
+}
+
+/// The names the parameters of the lambda whose arrow starts at `dash` bind.
+///
+/// The parameters are a single name (`key ->`) or a parenthesized list
+/// (`(key) ->`, `(String key, int n) ->`). The arrow of a switch case
+/// (`case CONST ->`) names no parameter.
+fn lambda_params(toks: &[Tok], dash: usize) -> Option<Vec<String>> {
+    let before = toks.get(dash.checked_sub(1)?)?;
+    if before.kind == Kind::Ident {
+        if is_keyword(&before.text) {
+            return None;
+        }
+        // `case CONST ->` is a switch case, not a lambda.
+        if dash >= 2 && toks[dash - 2].kind == Kind::Ident && is_keyword(&toks[dash - 2].text) {
+            return None;
+        }
+        return Some(vec![before.text.clone()]);
+    }
+    if !before.is(')') {
+        return None;
+    }
+    let open = matching_paren(toks, dash - 1)?;
+    Some(lambda_param_names(toks, open, dash - 1))
+}
+
+/// The names the parameters between `open` and `close` bind: the last name of
+/// every parameter, so both `key` and `String key` bind `key`.
+fn lambda_param_names(toks: &[Tok], open: usize, close: usize) -> Vec<String> {
+    let mut groups: Vec<Vec<usize>> = vec![vec![]];
+    let mut angle = 0i32;
+    let mut paren = 0i32;
+    for (i, t) in toks.iter().enumerate().take(close).skip(open + 1) {
+        if t.kind == Kind::Punct {
+            if t.is('<') {
+                angle += 1;
+            } else if t.is('>') {
+                angle -= 1;
+            } else if t.is('(') {
+                paren += 1;
+            } else if t.is(')') {
+                paren -= 1;
+            } else if t.is(',') && angle <= 0 && paren == 0 {
+                groups.push(vec![]);
+                continue;
+            }
+        }
+        groups.last_mut().expect("a group is always open").push(i);
+    }
+    let mut names = Vec::new();
+    for group in &groups {
+        let name = group.iter().rev().find(|&&i| toks[i].kind == Kind::Ident && !is_keyword(&toks[i].text));
+        if let Some(&i) = name {
+            names.push(toks[i].text.clone());
+        }
+    }
+    names
+}
+
+/// The index of the `(` that opens the parenthesis closed at `close`.
+fn matching_paren(toks: &[Tok], close: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut i = close;
+    loop {
+        let t = toks.get(i)?;
+        if t.is(')') {
+            depth += 1;
+        } else if t.is('(') {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i = i.checked_sub(1)?;
+    }
+}
+
+/// The index of the token that ends the body of a lambda: the token after
+/// its block, or the semicolon or comma that ends the expression it holds.
+fn lambda_body_end(toks: &[Tok], body_start: usize, hi: usize) -> usize {
+    if body_start >= hi {
+        return hi;
+    }
+    if toks[body_start].is('{') {
+        return match_brace(toks, body_start).map(|close| close + 1).unwrap_or(hi);
+    }
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate().take(hi).skip(body_start) {
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        if t.is('(') || t.is('[') || t.is('{') {
+            depth += 1;
+        } else if t.is(')') || t.is(']') || t.is('}') {
+            if depth == 0 {
+                return i;
+            }
+            depth -= 1;
+        } else if depth == 0 && (t.is(';') || t.is(',')) {
+            return i;
+        }
+    }
+    hi
 }
 
 /// The parameters a method declares: the types and names of its parameter
@@ -1896,5 +2043,121 @@ public non-sealed class OrderRepository {
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].namespace, "com.acme.Mapper");
         assert_eq!(refs[0].id, "selectById");
+    }
+
+    #[test]
+    fn a_lambda_parameter_shadows_an_outer_constant() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save(OrderEntity order) {
+        final String key = "com.acme.Mapper.insertOrder";
+        Function<String, Object> f = key -> daoSupport.update(key, order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 0);
+    }
+
+    #[test]
+    fn a_parenthesized_lambda_parameter_shadows_an_outer_constant() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save(OrderEntity order) {
+        final String key = "com.acme.Mapper.insertOrder";
+        Function<String, Object> f = (key) -> daoSupport.update(key, order);
+        BiFunction<String, OrderEntity, Object> g = (String key, OrderEntity row) -> daoSupport.update(key, row);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 0);
+    }
+
+    #[test]
+    fn restores_the_outer_constant_after_a_lambda() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save(OrderEntity order) {
+        final String key = "com.acme.Mapper.insertOrder";
+        Function<String, Object> f = key -> daoSupport.update(key, order);
+        daoSupport.update(key, order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "insertOrder");
+    }
+
+    #[test]
+    fn a_lambda_parameter_shadows_an_outer_constant_in_a_block_body() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save(OrderEntity order) {
+        final String key = "com.acme.Mapper.insertOrder";
+        Consumer<String> f = key -> {
+            daoSupport.update(key, order);
+        };
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 0);
+    }
+
+    #[test]
+    fn a_lambda_parameter_shadows_an_outer_constant_in_a_call_argument() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save(OrderEntity order) {
+        final String key = "com.acme.Mapper.insertOrder";
+        orders.forEach(key -> daoSupport.update(key, order));
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 0);
+    }
+
+    #[test]
+    fn a_lambda_parameter_leaves_the_other_names_alone() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save(OrderEntity order) {
+        final String key = "com.acme.Mapper.insertOrder";
+        final String other = "com.acme.Mapper.selectById";
+        Consumer<String> f = key -> daoSupport.update(other, order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "selectById");
+    }
+
+    #[test]
+    fn a_switch_case_arrow_names_no_parameter() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save(OrderEntity order) {
+        switch (order.getType()) {
+            case 1 -> daoSupport.update("com.acme.Mapper.selectById", order);
+            default -> daoSupport.update("com.acme.Mapper.insertOrder", order);
+        }
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 2);
     }
 }
