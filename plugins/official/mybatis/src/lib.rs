@@ -9,10 +9,12 @@
 //! is read too: the method and the calls on it jump to the XML holding the
 //! statement, and the XML jumps back to the method.
 
+use crate::classpath_index::ClasspathIndex;
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
 use openidea_plugin::text::{offset, position};
 use openidea_plugin::{
-    Error, Invocation, Location, Plugin, Position, Project, Range, TextQuery, host, register_plugin,
+    Context, Error, Event, EventKind, Invocation, Location, LogLevel, Plugin, Position, Project, Range, TextQuery,
+    host, register_plugin,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -756,6 +758,12 @@ pub struct Navigator {
     xml_candidates: BTreeMap<String, BTreeMap<String, (Instant, Vec<String>)>>,
     /// project root → statement key → the repository methods naming it.
     repo_methods: BTreeMap<String, BTreeMap<String, (Instant, RepoMethods)>>,
+    /// The mapper XMLs of the projects' dependency jars: the events build
+    /// it, the providers only read it.
+    index: ClasspathIndex,
+    /// The projects whose classpath is being indexed: a project is indexed
+    /// once, however many events name it.
+    indexing: BTreeSet<String>,
 }
 
 impl Navigator {
@@ -1224,6 +1232,47 @@ impl Navigator {
             out
         }
     }
+
+    /// Indexes the classpath of `project` in a task of its own.
+    ///
+    /// The scan is incremental: only the jars that are new or whose
+    /// fingerprint changed are read. A project that is being indexed is left
+    /// alone, and the providers never wait for the scan: they only read the
+    /// index it fills. `ctx` is the window the event came from: the index
+    /// belongs to the project, not to the window.
+    fn ensure_project_index(&mut self, project: &Project, _ctx: &Invocation) {
+        let Ok(root) = project.root() else { return };
+        if !self.indexing.insert(root.clone()) {
+            // The project is being indexed: the running task does it.
+            return;
+        }
+        let task = host::begin_task(&format!("MyBatis: index {root}"), true);
+        let result = self.index.ensure(project, &task, false);
+        self.indexing.remove(&root);
+        match result {
+            Ok(()) => {}
+            Err(Error::Cancelled) => {}
+            Err(error) => host::log(LogLevel::Warn, &format!("the classpath of {root} is not indexed: {error}")),
+        }
+    }
+
+    /// Checks the projects whose index was built: the schedule refreshes
+    /// them, and only them.
+    ///
+    /// The projects of this instance and the ones a previous session left in
+    /// the storage are checked; the projects that were never used are not.
+    /// The projects the events of this batch named are left alone: they
+    /// were just indexed.
+    fn refresh_loaded_projects(&mut self, fresh: &BTreeSet<String>, ctx: &Invocation) {
+        let Ok(projects) = host::projects() else { return };
+        let mut roots: BTreeSet<String> = self.index.loaded().into_iter().collect();
+        roots.extend(self.index.stored());
+        roots.retain(|root| !fresh.contains(root));
+        for root in roots {
+            let Some(project) = projects.iter().find(|p| p.root().is_ok_and(|other| other == root)) else { continue };
+            self.ensure_project_index(project, ctx);
+        }
+    }
 }
 
 fn contains(r: Range, p: Position) -> bool {
@@ -1380,7 +1429,64 @@ fn annotation_param_completion(doc: &Document, at: Position) -> Vec<CompletionIt
     Vec::new()
 }
 
+/// Whether the path is a Java or an XML file: the plugin listens to those.
+fn is_mapper_file(path: &str) -> bool {
+    let path = path.to_ascii_lowercase();
+    path.ends_with(".java") || path.ends_with(".xml")
+}
+
 impl Plugin for Navigator {
+    /// Listens to the Java and XML files of every project, and to the
+    /// schedule: the classpath index is built for the project a file
+    /// belongs to, never for all the open ones.
+    fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
+        if !ctx.has("events") {
+            host::log(LogLevel::Warn, "the events capability is not granted: the classpath is not indexed");
+            return Ok(());
+        }
+        for kind in ["file-opened", "file-saved"] {
+            if let Err(error) = host::subscribe_paths(kind, &["**/*.java", "**/*.xml"]) {
+                host::log(LogLevel::Warn, &format!("the {kind} events are not delivered: {error}"));
+            }
+        }
+        if let Err(error) = host::subscribe(EventKind::Scheduled) {
+            host::log(LogLevel::Warn, &format!("the schedule is not delivered: {error}"));
+        }
+        Ok(())
+    }
+
+    /// Indexes the classpath of the project the events belong to.
+    ///
+    /// A file names its project, and only that project is indexed: the
+    /// other open projects are not touched. The schedule checks the
+    /// projects that are loaded, not every open one.
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        // The projects the events name, once each.
+        let mut wanted: BTreeMap<String, Project> = BTreeMap::new();
+        let mut scheduled = false;
+        for event in events {
+            match event {
+                Event::FileOpened(path) | Event::FileSaved(path) => {
+                    if !is_mapper_file(path) {
+                        continue;
+                    }
+                    let Some(project) = host::project_of(path) else { continue };
+                    let Ok(root) = project.root() else { continue };
+                    wanted.entry(root).or_insert(project);
+                }
+                Event::Scheduled => scheduled = true,
+                _ => {}
+            }
+        }
+        for project in wanted.values() {
+            self.ensure_project_index(project, ctx);
+        }
+        if scheduled {
+            let fresh: BTreeSet<String> = wanted.into_keys().collect();
+            self.refresh_loaded_projects(&fresh, ctx);
+        }
+    }
+
     fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         Err(Error::NotFound(format!("command {id}")))
     }
@@ -1392,7 +1498,7 @@ register_plugin!(Navigator, providers);
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
-    use openidea_plugin::{TextMatch, TextSearch};
+    use openidea_plugin::{ArtifactEntry, BuildArtifact, TextMatch, TextSearch};
 
     const JAVA: &str = "package com.acme;\n\nimport org.apache.ibatis.annotations.Param;\n\npublic interface UserMapper {\n    User findById(@Param(\"id\") long id);\n\n    int insert(User user);\n\n    default void helper() {}\n\n    List<User> search(String name, int limit);\n}\n";
     const XML: &str = "<?xml version=\"1.0\"?>\n<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\" resultType=\"User\">\n    select * from users where id = #{id}\n  </select>\n  <insert id=\"insert\">\n    insert into users values (#{user})\n  </insert>\n  <select id=\"\">\n  </select>\n</mapper>\n";
@@ -2409,5 +2515,125 @@ mod tests {
         let to = n.definition(&step, at);
         assert_eq!(to.len(), 1, "{to:?}");
         assert!(to[0].path.ends_with("IspSignBusiInfoMapper_ext.xml"), "{:?}", to[0].path);
+    }
+
+    /// The mapper XML a dependency jar holds.
+    const JAR_XML: &str =
+        "<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\">select 1</select>\n</mapper>\n";
+
+    /// A host with two open projects and one jar holding a mapper.
+    fn two_projects() -> MockHost {
+        let host = MockHost::install();
+        host.set_project_root(Some("/one"));
+        host.add_project("/two");
+        host.set_build_artifacts(vec![BuildArtifact { path: "/m2/a.jar".into(), stamp: "1:100".into() }]);
+        host.set_build_artifact_entries(vec![ArtifactEntry {
+            artifact_path: "/m2/a.jar".into(),
+            entry_path: "mapper/UserMapper.xml".into(),
+            text: Some(JAR_XML.into()),
+        }]);
+        host
+    }
+
+    /// The event of a file names its project: only that project is indexed.
+    #[test]
+    fn project_lazy_index_indexes_only_the_project_of_the_event() {
+        let host = two_projects();
+        let mut n = Navigator::default();
+        n.activate(&host.context("openidea.mybatis")).unwrap();
+        n.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
+
+        assert_eq!(n.index.loaded(), ["/one"], "only the project of the event is indexed");
+        // The other project was not indexed: only the manifest and the jar of
+        // the first one are stored.
+        assert_eq!(host.storage().len(), 2, "{:?}", host.storage().keys());
+        // The index of the event's project holds the jar's mapper.
+        assert_eq!(n.index.find("/one", "com.acme.UserMapper", "findById").len(), 1);
+        assert!(n.index.find("/two", "com.acme.UserMapper", "findById").is_empty());
+    }
+
+    /// The events of one project start one indexing task.
+    #[test]
+    fn project_lazy_index_starts_one_task_for_the_events_of_a_project() {
+        let host = two_projects();
+        let mut n = Navigator::default();
+        n.handle_events(
+            &[
+                Event::FileOpened("/one/src/main/java/A.java".into()),
+                Event::FileSaved("/one/src/main/resources/mapper/UserMapper.xml".into()),
+            ],
+            &host.invocation(),
+        );
+        assert_eq!(host.tasks().len(), 1, "the events of one project start one task");
+
+        // A file that is neither Java nor XML is not the plugin's business.
+        n.handle_events(&[Event::FileOpened("/one/notes.txt".into())], &host.invocation());
+        assert_eq!(host.tasks().len(), 1, "a file that is not Java or XML is ignored");
+    }
+
+    /// The schedule checks the projects that are loaded, not every open one.
+    #[test]
+    fn project_lazy_index_checks_only_the_loaded_projects_on_schedule() {
+        let host = two_projects();
+        let mut n = Navigator::default();
+        // Nothing is loaded yet: there is nothing to check.
+        n.handle_events(&[Event::Scheduled], &host.invocation());
+        assert!(host.tasks().is_empty(), "the schedule does not load a project");
+
+        n.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
+        assert_eq!(host.tasks().len(), 1);
+        n.handle_events(&[Event::Scheduled], &host.invocation());
+        assert_eq!(host.tasks().len(), 2, "the schedule checks the loaded project");
+        assert_eq!(n.index.loaded(), ["/one"], "the project that was never used is not checked");
+    }
+
+    /// The plugin listens to the Java and XML files of every project.
+    #[test]
+    fn project_lazy_index_subscribes_to_the_java_and_xml_files() {
+        let host = MockHost::install();
+        let mut n = Navigator::default();
+        n.activate(&host.context("openidea.mybatis")).unwrap();
+        let subs = host.path_subscriptions();
+        assert_eq!(subs["file-opened"], ["**/*.java", "**/*.xml"]);
+        assert_eq!(subs["file-saved"], ["**/*.java", "**/*.xml"]);
+        assert!(host.subscriptions().contains(&EventKind::Scheduled), "the schedule is subscribed");
+    }
+
+    /// The providers read the index; they never build it.
+    #[test]
+    fn project_lazy_index_leaves_the_scan_to_the_events() {
+        let host = two_projects();
+        let mut n = Navigator::default();
+        let java = doc("/one/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+        let _markers = n.line_markers(&java);
+        assert!(host.tasks().is_empty(), "a provider call does not scan the classpath");
+        assert!(n.index.loaded().is_empty(), "a provider call does not load a project");
+    }
+
+    /// A project that is being indexed is not indexed again.
+    #[test]
+    fn project_lazy_index_skips_a_project_that_is_being_indexed() {
+        let host = two_projects();
+        let mut n = Navigator::default();
+        // The scan of the project runs already.
+        n.indexing.insert("/one".into());
+        n.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
+        assert!(host.tasks().is_empty(), "the running task does it");
+        assert!(n.index.loaded().is_empty(), "the project is not indexed twice");
+    }
+
+    /// The schedule restores the projects a previous session loaded.
+    #[test]
+    fn project_lazy_index_checks_the_stored_projects_on_schedule() {
+        let host = two_projects();
+        let mut first = Navigator::default();
+        first.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
+        assert_eq!(host.tasks().len(), 1);
+
+        // A new instance: the index of the project is in the storage only.
+        let mut n = Navigator::default();
+        n.handle_events(&[Event::Scheduled], &host.invocation());
+        assert_eq!(host.tasks().len(), 2, "the schedule restores the stored project");
+        assert_eq!(n.index.loaded(), ["/one"]);
     }
 }

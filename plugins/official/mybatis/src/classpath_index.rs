@@ -9,7 +9,7 @@
 use crate::parse_xml;
 use openidea_plugin::{ArtifactEntry, BuildArtifact, Error, Location, LogLevel, Position, Project, Range, host};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The prefix of every key this plugin writes.
@@ -150,6 +150,8 @@ struct StoredProject {
     hash: String,
     /// When the project was last used.
     last_used: u64,
+    /// The root of the project, as its manifest holds it.
+    root: String,
     /// The keys of its manifest and of its jars.
     keys: Vec<String>,
 }
@@ -159,6 +161,9 @@ struct StoredProject {
 pub struct ClasspathIndex {
     /// The projects kept in memory, by root.
     projects: BTreeMap<String, ProjectIndex>,
+    /// The projects whose index was built at least once: the schedule
+    /// refreshes them, and only them.
+    loaded: BTreeSet<String>,
 }
 
 impl ClasspathIndex {
@@ -307,6 +312,7 @@ impl ClasspathIndex {
         };
         // The project is in memory now; the oldest one leaves it.
         self.projects.insert(root.clone(), ProjectIndex { jars, last_used: now, persisted });
+        self.loaded.insert(root.clone());
         self.evict_memory(&root);
         if cancelled {
             return Err(Error::Cancelled);
@@ -361,6 +367,27 @@ impl ClasspathIndex {
             let Some(root) = oldest else { break };
             self.projects.remove(&root);
         }
+    }
+
+    /// The roots of the projects whose index was built in this instance.
+    pub fn loaded(&self) -> Vec<String> {
+        self.loaded.iter().cloned().collect()
+    }
+
+    /// Whether the index of the project was built.
+    pub fn is_loaded(&self, root: &str) -> bool {
+        self.loaded.contains(root)
+    }
+
+    /// The roots of the projects whose index is in the storage: the ones a
+    /// previous session loaded.
+    pub fn stored(&self) -> Vec<String> {
+        stored_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|project| project.root)
+            .filter(|root| !root.is_empty())
+            .collect()
     }
 }
 
@@ -450,6 +477,7 @@ fn stored_projects() -> Result<Vec<StoredProject>, Error> {
         let entry = projects.entry(project.to_owned()).or_insert_with(|| StoredProject {
             hash: project.to_owned(),
             last_used: 0,
+            root: String::new(),
             keys: Vec::new(),
         });
         entry.keys.push(key);
@@ -458,11 +486,10 @@ fn stored_projects() -> Result<Vec<StoredProject>, Error> {
     // cannot be read leaves the project the oldest one.
     for project in projects.values_mut() {
         let Some(manifest) = project.keys.iter().find(|key| key.ends_with(":manifest")) else { continue };
-        project.last_used = host::storage::get(manifest)
-            .ok()
-            .flatten()
-            .and_then(|raw| serde_json::from_str::<Manifest>(&raw).ok())
-            .map_or(0, |manifest| manifest.last_used);
+        let manifest =
+            host::storage::get(manifest).ok().flatten().and_then(|raw| serde_json::from_str::<Manifest>(&raw).ok());
+        project.last_used = manifest.as_ref().map_or(0, |manifest| manifest.last_used);
+        project.root = manifest.map_or(String::new(), |manifest| manifest.root);
     }
     Ok(projects.into_values().collect())
 }
@@ -930,5 +957,29 @@ mod tests {
         let mut fresh = ClasspathIndex::default();
         fresh.ensure_with(&project("/project"), &task(), false, STORAGE_BUDGET, &reader).unwrap();
         assert_eq!(reads.get(), 3);
+    }
+
+    /// The third project leaves the memory; its data stays in the storage.
+    #[test]
+    fn project_lazy_index_keeps_the_data_of_an_evicted_project_in_the_storage() {
+        let host = MockHost::install();
+        host.set_project_root(Some("/one"));
+        host.add_project("/two");
+        host.add_project("/three");
+        two_jars(&host);
+        let mut index = ClasspathIndex::default();
+        index.ensure(&project("/one"), &task(), false).unwrap();
+        index.ensure(&project("/two"), &task(), false).unwrap();
+        index.ensure(&project("/three"), &task(), false).unwrap();
+
+        // The oldest project left the memory.
+        assert!(index.find("/one", "com.acme.UserMapper", "findById").is_empty());
+        assert_eq!(index.find("/two", "com.acme.UserMapper", "findById").len(), 1);
+        assert_eq!(index.find("/three", "com.acme.UserMapper", "findById").len(), 1);
+        // Its data is still in the storage: the next instance reads it there.
+        assert!(host::storage::get(&manifest_key("/one")).unwrap().is_some());
+        assert!(host::storage::get(&jar_key("/one", "/m2/a.jar")).unwrap().is_some());
+        // The projects that were loaded are known.
+        assert_eq!(index.loaded(), ["/one", "/three", "/two"]);
     }
 }
