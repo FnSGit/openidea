@@ -48,8 +48,10 @@ pub struct JavaMethod {
 pub struct JavaClass {
     /// The class's fully qualified name (`com.acme.OrderRepository`).
     pub name: Option<String>,
-    /// The imported simple names and their fully qualified names; a wildcard
-    /// import is kept under `*` with the imported package.
+    /// The imported simple names and their fully qualified names. A wildcard
+    /// import names no simple name, so it is not in the map; it is read when
+    /// a class name is resolved, and several of them leave that name
+    /// ambiguous.
     pub imports: BTreeMap<String, String>,
     /// The class's methods.
     pub methods: Vec<JavaMethod>,
@@ -163,15 +165,29 @@ fn decode(raw: &str) -> String {
 /// What the file's own tokens say about it.
 struct FileScan {
     package: Option<String>,
+    /// The imported simple names and their fully qualified names.
     imports: BTreeMap<String, String>,
+    /// The packages of the wildcard imports (`import a.b.*;`).
+    wildcards: Vec<String>,
     class_name: Option<String>,
     /// The class body's braces, as token indices.
     body: Option<(usize, usize)>,
 }
 
-/// The package, the imports and the first class of the file.
+/// A type the file declares at its top level.
+struct TopType {
+    name: String,
+    /// The token indices of the type body's braces.
+    body: (usize, usize),
+    /// Whether the type is declared `public`.
+    is_public: bool,
+}
+
+/// The package, the imports and the primary type of the file.
 fn scan(toks: &[Tok]) -> FileScan {
-    let mut out = FileScan { package: None, imports: BTreeMap::new(), class_name: None, body: None };
+    let mut out =
+        FileScan { package: None, imports: BTreeMap::new(), wildcards: Vec::new(), class_name: None, body: None };
+    let mut types: Vec<TopType> = Vec::new();
     let mut depth = 0usize;
     let mut i = 0;
     while i < toks.len() {
@@ -196,16 +212,24 @@ fn scan(toks: &[Tok]) -> FileScan {
                     continue;
                 }
                 "import" => {
-                    if let Some((name, fqn, next)) = import_of(toks, i + 1) {
-                        out.imports.insert(name, fqn);
-                        i = next;
+                    if let Some(import) = import_of(toks, i + 1) {
+                        match import {
+                            Import::Name { simple, fqn, next } => {
+                                out.imports.insert(simple, fqn);
+                                i = next;
+                            }
+                            Import::Wildcard { package, next } => {
+                                out.wildcards.push(package);
+                                i = next;
+                            }
+                        }
                         continue;
                     }
                 }
                 "class" | "interface" | "enum" | "record" => {
                     if let Some((name, open, close)) = class_of(toks, i) {
-                        out.class_name = Some(name);
-                        out.body = Some((open, close));
+                        let is_public = is_public_type(toks, i);
+                        types.push(TopType { name, body: (open, close), is_public });
                         i = close + 1;
                         continue;
                     }
@@ -214,6 +238,13 @@ fn scan(toks: &[Tok]) -> FileScan {
             }
         }
         i += 1;
+    }
+    // The primary type is the public one; a file without a public type has
+    // its first type.
+    let primary = types.iter().find(|t| t.is_public).or_else(|| types.first());
+    if let Some(primary) = primary {
+        out.class_name = Some(primary.name.clone());
+        out.body = Some(primary.body);
     }
     out
 }
@@ -237,10 +268,17 @@ fn dotted(toks: &[Tok], i: usize) -> (String, usize) {
     (parts.join("."), j)
 }
 
-/// The import at `i`: its simple name (or `*`), its fully qualified name and
-/// the index after its semicolon. A static import names a member, not a type,
-/// and is left out.
-fn import_of(toks: &[Tok], i: usize) -> Option<(String, String, usize)> {
+/// An import: a name, or a whole package.
+enum Import {
+    /// `import a.b.C;` — the simple name and its fully qualified name.
+    Name { simple: String, fqn: String, next: usize },
+    /// `import a.b.*;` — the imported package.
+    Wildcard { package: String, next: usize },
+}
+
+/// The import at `i` and the index after its semicolon. A static import names
+/// a member, not a type, and is left out.
+fn import_of(toks: &[Tok], i: usize) -> Option<Import> {
     let first = toks.get(i)?;
     if first.kind != Kind::Ident || first.text == "static" {
         return None;
@@ -258,10 +296,29 @@ fn import_of(toks: &[Tok], i: usize) -> Option<(String, String, usize)> {
     }
     let next = (j + 1).min(toks.len());
     if wildcard {
-        return Some(("*".to_owned(), name, next));
+        return Some(Import::Wildcard { package: name, next });
     }
     let simple = name.rsplit('.').next().unwrap_or(&name).to_owned();
-    Some((simple, name, next))
+    Some(Import::Name { simple, fqn: name, next })
+}
+
+/// Whether the type declared at the `class` keyword at `i` is `public`: the
+/// modifiers in front of it are read, so `public final class` counts too.
+fn is_public_type(toks: &[Tok], i: usize) -> bool {
+    let mut j = i;
+    while j > 0 {
+        j -= 1;
+        let t = &toks[j];
+        if t.kind != Kind::Ident {
+            break;
+        }
+        match t.text.as_str() {
+            "public" => return true,
+            "final" | "abstract" | "static" | "sealed" => continue,
+            _ => break,
+        }
+    }
+    false
 }
 
 /// The class declared at the `class` keyword at `i`: its name and the token
@@ -441,8 +498,9 @@ fn declarator(toks: &[Tok], group: &[usize]) -> Option<Var> {
         return None;
     }
     let value = assign.and_then(|n| {
-        let v = group.get(n + 1)?;
-        if toks[*v].kind == Kind::Str { Some(toks[*v].text.clone()) } else { None }
+        let first = *group.get(n + 1)?;
+        let end = group.last()? + 1;
+        single_literal(toks, first, end)
     });
     Some(Var { ty, name, value, is_final })
 }
@@ -504,8 +562,12 @@ fn var_decl(toks: &[Tok], i: usize, hi: usize) -> Option<(Var, usize)> {
     if !(next.is('=') || next.is(';') || next.is(',')) {
         return None;
     }
-    let value =
-        if next.is('=') { toks.get(after + 1).filter(|t| t.kind == Kind::Str).map(|t| t.text.clone()) } else { None };
+    let value = if next.is('=') {
+        let end = end_of_statement(toks, after + 1, hi);
+        single_literal(toks, after + 1, end)
+    } else {
+        None
+    };
     Some((Var { ty, name: name.text.clone(), value, is_final }, after))
 }
 
@@ -604,19 +666,16 @@ impl Scope {
         }
     }
 
-    /// An assignment: the name holds the literal only when the assigned
-    /// expression is one. A later assignment replaces an earlier constant.
-    fn assign(&mut self, name: &str, value: Option<&str>) {
-        match value {
-            Some(value) => {
-                self.consts.insert(name.to_owned(), value.to_owned());
-            }
-            None => {
-                self.consts.remove(name);
-            }
-        }
+    /// An assignment: what the name holds afterwards is not known, so any
+    /// constant it held is dropped. An assignment never makes a constant.
+    fn assign(&mut self, name: &str) {
+        self.consts.remove(name);
     }
 }
+
+/// The names a block declares are gone when the block ends: the walker keeps
+/// the scope of every block it enters, so the names outside it come back.
+type Block = (BTreeMap<String, String>, BTreeMap<String, String>);
 
 /// What a piece of a statement key is made of.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -679,23 +738,45 @@ fn statement_of(segs: &[Seg], toks: &[Tok], lo: usize, hi: usize, positions: &mu
     Some(StatementRef { namespace, id, range })
 }
 
+/// What the file says about the names a statement key can be built from.
+struct Resolution<'a> {
+    /// The imported simple names and their fully qualified names.
+    imports: &'a BTreeMap<String, String>,
+    /// The packages of the wildcard imports.
+    wildcards: &'a [String],
+    /// The package the file itself is in.
+    package: Option<&'a str>,
+}
+
+impl Resolution<'_> {
+    /// The fully qualified name of the class named `name`.
+    ///
+    /// A name the file imports is read from the import. A name only a wildcard
+    /// import can name is read from it when there is exactly one such import:
+    /// several of them leave the name ambiguous, and it is not guessed.
+    fn class(&self, name: &str) -> Option<String> {
+        if let Some(fqn) = self.imports.get(name) {
+            return Some(fqn.clone());
+        }
+        match self.wildcards {
+            [pkg] => return Some(format!("{pkg}.{name}")),
+            [] => {}
+            _ => return None,
+        }
+        self.package.map(|p| format!("{p}.{name}"))
+    }
+}
+
 /// The pieces of the statement key the argument at `lo..hi` spells out. A
 /// piece the file does not spell out leaves the whole key unknown.
-fn eval_expr(
-    toks: &[Tok],
-    lo: usize,
-    hi: usize,
-    scope: &Scope,
-    imports: &BTreeMap<String, String>,
-    package: Option<&str>,
-) -> Option<Vec<Seg>> {
+fn eval_expr(toks: &[Tok], lo: usize, hi: usize, scope: &Scope, res: &Resolution) -> Option<Vec<Seg>> {
     if lo >= hi {
         return None;
     }
     // `a + b`
     if let Some(pos) = top_level(toks, lo, hi, '+') {
-        let mut segs = eval_expr(toks, lo, pos, scope, imports, package)?;
-        segs.extend(eval_expr(toks, pos + 1, hi, scope, imports, package)?);
+        let mut segs = eval_expr(toks, lo, pos, scope, res)?;
+        segs.extend(eval_expr(toks, pos + 1, hi, scope, res)?);
         return Some(segs);
     }
     // `a.concat(b)`
@@ -705,10 +786,10 @@ fn eval_expr(
         && toks[p - 1].text == "concat"
         && toks[p - 2].is('.')
     {
-        let mut segs = eval_expr(toks, lo, p - 2, scope, imports, package)?;
+        let mut segs = eval_expr(toks, lo, p - 2, scope, res)?;
         let close = match_paren(toks, p);
         let inner_end = close.filter(|c| *c < hi).unwrap_or(hi);
-        segs.extend(eval_expr(toks, p + 1, inner_end, scope, imports, package)?);
+        segs.extend(eval_expr(toks, p + 1, inner_end, scope, res)?);
         return Some(segs);
     }
     if hi - lo == 1 {
@@ -736,22 +817,11 @@ fn eval_expr(
             && toks[lo + 5].is('(')
             && toks[lo + 6].is(')')
         {
-            let fqn = resolve_class(&t.text, imports, package)?;
+            let fqn = res.class(&t.text)?;
             return Some(vec![Seg { text: fqn, kind: SegKind::Class, raw: None }]);
         }
     }
     None
-}
-
-/// The fully qualified name of the class named `name`.
-fn resolve_class(name: &str, imports: &BTreeMap<String, String>, package: Option<&str>) -> Option<String> {
-    if let Some(fqn) = imports.get(name) {
-        return Some(fqn.clone());
-    }
-    if let Some(pkg) = imports.get("*") {
-        return Some(format!("{pkg}.{name}"));
-    }
-    package.map(|p| format!("{p}.{name}"))
 }
 
 /// The index of the `+` at the top level of `lo..hi`.
@@ -871,15 +941,10 @@ pub fn parse_class(text: &str) -> JavaClass {
             if scan.class_name.as_deref() == Some(name_tok.text.as_str()) {
                 continue;
             }
-            let statements = statements_in(
-                &toks,
-                body_open + 1,
-                body_close,
-                &fields,
-                &scan.imports,
-                scan.package.as_deref(),
-                &mut positions,
-            );
+            let res =
+                Resolution { imports: &scan.imports, wildcards: &scan.wildcards, package: scan.package.as_deref() };
+            let statements =
+                statements_in(&toks, body_open + 1, body_close, &fields, &params(&toks, paren), &res, &mut positions);
             let name = Named { name: name_tok.text.clone(), range: positions.range(name_tok.start, name_tok.end) };
             let body = positions.range(toks[body_open].start, toks[body_close].end);
             methods.push(JavaMethod { name, body, statements });
@@ -889,7 +954,8 @@ pub fn parse_class(text: &str) -> JavaClass {
 }
 
 /// The type of the variable `receiver` is declared with, if the file declares
-/// one: a field of the class or a local variable of one of its methods.
+/// one: a field of the class, a parameter of one of its methods or a local
+/// variable of one of its methods.
 ///
 /// A name declared with more than one type is ambiguous — the caller cannot
 /// tell which declaration it is looking at — and reports no type at all.
@@ -908,6 +974,11 @@ pub fn resolve_receiver_type(text: &str, receiver: &str) -> Option<String> {
         }
     }
     for member in &members {
+        let Some(paren) = call_paren(&toks, &member.header) else { continue };
+        // A parameter shadows a field of the same name.
+        for var in params(&toks, paren) {
+            types.entry(var.name).or_default().insert(var.ty);
+        }
         let Some((body_open, body_close)) = member.body else { continue };
         for var in locals(&toks, body_open + 1, body_close) {
             types.entry(var.name).or_default().insert(var.ty);
@@ -930,26 +1001,49 @@ pub fn statement_refs(text: &str, method_name: &str) -> Vec<StatementRef> {
 /// The walk follows the method body in order: a declaration or an assignment
 /// changes what the names around it hold, so a key is read with the values
 /// the method has at that point. A call is read wherever it stands — also
-/// inside another call's arguments — and every call is read once.
+/// inside another call's arguments — and every call is read once. The names a
+/// block declares are gone when the block ends.
 fn statements_in(
     toks: &[Tok],
     lo: usize,
     hi: usize,
     fields: &[Var],
-    imports: &BTreeMap<String, String>,
-    package: Option<&str>,
+    params: &[Var],
+    res: &Resolution,
     positions: &mut Positions,
 ) -> Vec<StatementRef> {
     let mut scope = Scope::of(fields.iter().cloned());
+    // A parameter shadows a field of the same name.
+    for param in params {
+        scope.declare(param);
+    }
+    let mut blocks: Vec<Block> = Vec::new();
     let mut out: Vec<StatementRef> = Vec::new();
     let mut i = lo;
     let mut at_start = true;
     while i < hi {
         let t = &toks[i];
-        if t.kind == Kind::Punct && (t.is(';') || t.is('{') || t.is('}')) {
-            at_start = true;
-            i += 1;
-            continue;
+        if t.kind == Kind::Punct {
+            if t.is('{') {
+                blocks.push((scope.types.clone(), scope.consts.clone()));
+                at_start = true;
+                i += 1;
+                continue;
+            }
+            if t.is('}') {
+                if let Some((types, consts)) = blocks.pop() {
+                    scope.types = types;
+                    scope.consts = consts;
+                }
+                at_start = true;
+                i += 1;
+                continue;
+            }
+            if t.is(';') {
+                at_start = true;
+                i += 1;
+                continue;
+            }
         }
         // A declaration at the start of a statement.
         if at_start && let Some((var, next)) = var_decl(toks, i, hi) {
@@ -958,12 +1052,12 @@ fn statements_in(
             at_start = false;
             continue;
         }
-        // An assignment: the name holds what is assigned to it.
+        // An assignment: what the name holds afterwards is not known.
         if t.kind == Kind::Ident
             && toks.get(i + 1).is_some_and(|n| n.is('='))
             && !toks.get(i + 2).is_some_and(|n| n.is('='))
         {
-            scope.assign(&t.text, literal_value(toks, i + 2, hi).as_deref());
+            scope.assign(&t.text);
             i += 1;
             at_start = false;
             continue;
@@ -982,7 +1076,7 @@ fn statements_in(
                 let arg_lo = i + 4;
                 let arg_hi = first_argument_end(toks, arg_lo, close);
                 if arg_hi > arg_lo
-                    && let Some(segs) = eval_expr(toks, arg_lo, arg_hi, &scope, imports, package)
+                    && let Some(segs) = eval_expr(toks, arg_lo, arg_hi, &scope, res)
                     && let Some(statement) = statement_of(&segs, toks, arg_lo, arg_hi, positions)
                 {
                     out.push(statement);
@@ -993,6 +1087,28 @@ fn statements_in(
         i += 1;
     }
     out
+}
+
+/// The parameters a method declares: the types and names of its parameter
+/// list. A parameter shadows a field of the same name.
+fn params(toks: &[Tok], paren: usize) -> Vec<Var> {
+    let Some(close) = match_paren(toks, paren) else { return Vec::new() };
+    let mut groups: Vec<Vec<usize>> = vec![vec![]];
+    let mut angle = 0i32;
+    for (i, t) in toks.iter().enumerate().take(close).skip(paren + 1) {
+        if t.kind == Kind::Punct {
+            if t.is('<') {
+                angle += 1;
+            } else if t.is('>') {
+                angle -= 1;
+            } else if t.is(',') && angle <= 0 {
+                groups.push(vec![]);
+                continue;
+            }
+        }
+        groups.last_mut().expect("a group is always open").push(i);
+    }
+    groups.iter().filter_map(|g| declarator(toks, g)).collect()
 }
 
 /// The end of the first argument of a call: the comma that ends it, or the
@@ -1014,9 +1130,9 @@ fn first_argument_end(toks: &[Tok], lo: usize, close: usize) -> usize {
     close
 }
 
-/// The value of the expression at `from`, when it is a string literal.
-fn literal_value(toks: &[Tok], from: usize, hi: usize) -> Option<String> {
-    let end = end_of_statement(toks, from, hi);
+/// The value of the expression at `from..end`, when it is exactly one string
+/// literal. An expression that is more (`"a" + b`) is not read.
+fn single_literal(toks: &[Tok], from: usize, end: usize) -> Option<String> {
     if end == from + 1 && toks[from].kind == Kind::Str {
         return Some(toks[from].text.clone());
     }
@@ -1444,5 +1560,149 @@ public class OrderRepository {
         let start = openidea_plugin::text::offset(REPOSITORY, range.start).unwrap();
         let end = openidea_plugin::text::offset(REPOSITORY, range.end).unwrap();
         assert_eq!(&REPOSITORY[start..end], "updateByPkNo");
+    }
+
+    #[test]
+    fn ignores_a_constant_that_comes_from_an_assignment() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        String key;
+        key = "com.acme.Mapper.selectById";
+        daoSupport.update(key, order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn a_parameter_shadows_a_field_constant() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+    private final String key = "com.acme.Mapper.insertOrder";
+
+    public void save(String key) {
+        daoSupport.update(key, order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn a_parameter_shadows_a_field_receiver() {
+        let source = r#"public class MigrateStep {
+    private UserRepository repo;
+
+    public void migrate(OtherRepository repo) {
+        repo.save();
+    }
+}
+"#;
+        assert_eq!(resolve_receiver_type(source, "repo"), None);
+    }
+
+    #[test]
+    fn ignores_an_initializer_that_is_not_a_single_literal() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save(String suffix) {
+        final String key = "com.acme.Mapper.selectById" + suffix;
+        daoSupport.update(key, order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn restores_the_outer_constant_after_a_block() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+    private final String key = "com.acme.Mapper.insertOrder";
+
+    public void save() {
+        {
+            final String key = "com.acme.Mapper.otherId";
+            daoSupport.update(key, order);
+        }
+        daoSupport.update(key, order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        // The block's own constant is used inside the block; after the block
+        // the field's constant is back.
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "otherId");
+        assert_eq!(refs[1].namespace, "com.acme.Mapper");
+        assert_eq!(refs[1].id, "insertOrder");
+    }
+
+    #[test]
+    fn does_not_guess_between_two_wildcard_imports() {
+        let source = r#"package com.acme.repository;
+
+import com.a.entity.*;
+import com.b.entity.*;
+
+public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        daoSupport.update(OrderEntity.class.getName().concat(".insertOrder"), order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn reads_the_first_top_level_class() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        daoSupport.update("com.acme.Mapper.insertOrder", order);
+    }
+}
+
+class Helper {
+    private DaoSupport daoSupport;
+
+    public void other() {
+        daoSupport.update("com.acme.Mapper.otherStatement", order);
+    }
+}
+"#;
+        let class = parse_class(source);
+        assert_eq!(class.name.as_deref(), Some("OrderRepository"));
+        assert_eq!(statement_refs(source, "save").len(), 1);
+        assert!(statement_refs(source, "other").is_empty());
+    }
+
+    #[test]
+    fn reads_the_public_class_among_several_types() {
+        let source = r#"class Helper {
+    public void other() {
+    }
+}
+
+public final class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        daoSupport.update("com.acme.Mapper.insertOrder", order);
+    }
+}
+"#;
+        let class = parse_class(source);
+        assert_eq!(class.name.as_deref(), Some("OrderRepository"));
+        assert_eq!(statement_refs(source, "save").len(), 1);
+        assert!(statement_refs(source, "other").is_empty());
     }
 }
