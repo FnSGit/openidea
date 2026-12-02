@@ -50,6 +50,11 @@ pub fn resolve(root: &Path, graph: &BuildGraph, settings: &Settings) -> Result<V
                 continue;
             };
             let classifier = classifier(dep);
+            // A classifier that is not a safe part of a file name, or one of the
+            // reserved attachments, names no binary jar of the dependency.
+            if classifier.is_some_and(|c| !ide_sdk::libraries::valid_classifier(c)) {
+                continue;
+            }
             let key = format!("{}:{}", dep.group_id, dep.artifact_id);
             if let Some(reactor) = modules.get(&(module.scope, key)) {
                 // A module of the reactor: its own packaged jar, with the
@@ -69,8 +74,8 @@ pub fn resolve(root: &Path, graph: &BuildGraph, settings: &Settings) -> Result<V
             // One module opened out of a reactor: its siblings are packaged in
             // the reactor, but not necessarily installed in the repository.
             if graph.maven.len() == 1 {
-                let preferred = jar_file_name(&dep.artifact_id, version, classifier);
-                jars.extend(sibling_jars(&scope.root.join(&module.project.dir), &preferred));
+                let dir = scope.root.join(&module.project.dir);
+                jars.extend(sibling_jars(&scope.root, &dir, &dep.artifact_id, version, classifier));
             }
         }
     }
@@ -329,17 +334,56 @@ fn jar_file_name(artifact: &str, version: &str, classifier: Option<&str>) -> Str
 
 /// The packaged jar of a sibling of the only module of the graph: the reactor
 /// root holds the other modules of the build, whose jars may not be installed.
-fn sibling_jars(module_dir: &Path, preferred: &str) -> Vec<PathBuf> {
+///
+/// Only a verified reactor is scanned (its root holds the pom of the build and
+/// lies inside the scope), and only the jar of the artifact that was asked for
+/// is taken from a sibling: the other jars of a sibling are none of the
+/// plugin's business.
+fn sibling_jars(
+    scope_root: &Path,
+    module_dir: &Path,
+    artifact: &str,
+    version: &str,
+    classifier: Option<&str>,
+) -> Vec<PathBuf> {
     let Some(reactor) = module_dir.parent() else { return Vec::new() };
+    if !reactor.starts_with(scope_root) || !reactor.join("pom.xml").is_file() {
+        return Vec::new();
+    }
+    let preferred = jar_file_name(artifact, version, classifier);
     let mut out: Vec<PathBuf> = Vec::new();
     for entry in std::fs::read_dir(reactor).ok().into_iter().flatten().flatten() {
         let path = entry.path();
-        if !path.is_dir() {
+        if !path.is_dir() || path == module_dir {
             continue;
         }
-        out.extend(packaged_jars(&path.join("target"), Some(preferred)));
+        if let Some(jar) = sibling_jar(&path.join("target"), artifact, &preferred) {
+            out.push(jar);
+        }
     }
     out
+}
+
+/// The jar of `artifact` in the build output folder of a sibling: the one the
+/// coordinates name, or the one the build named after the artifact.
+fn sibling_jar(target: &Path, artifact: &str, preferred: &str) -> Option<PathBuf> {
+    let mut jars: Vec<PathBuf> = std::fs::read_dir(target).ok()?.flatten().map(|e| e.path()).collect();
+    jars.sort();
+    if let Some(jar) = jars.iter().find(|p| p.file_name().and_then(|n| n.to_str()) == Some(preferred)) {
+        return Some(jar.clone());
+    }
+    // A build that names its jar differently: the name still carries the artifact.
+    jars.iter()
+        .find(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with(&format!("{artifact}-"))
+                    && n.ends_with(".jar")
+                    && !n.ends_with("-sources.jar")
+                    && !n.ends_with("-javadoc.jar")
+                    && !n.ends_with("-tests.jar")
+            })
+        })
+        .cloned()
 }
 
 /// The freshness fingerprint of a jar: `<mtime-ms>:<len>`.
@@ -564,7 +608,8 @@ mod tests {
         let root = tmp.path().join("project");
         let repo = tmp.path().join("repo");
         let gradle_home = tmp.path().join("gradle");
-        // The sibling is packaged, but not installed in the repository.
+        // The reactor of the module, and the sibling packaged in it.
+        file(&root.join("pom.xml"));
         file(&root.join("sibling/target/sibling-1.0.jar"));
         let graph = BuildGraph {
             maven: vec![module("app", "1.0", "app", vec![dependency("sibling", "1.0")])],
@@ -576,6 +621,72 @@ mod tests {
         let artifacts = resolve(&root, &graph, &settings).unwrap();
         let paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
         assert!(paths.iter().any(|p| p.ends_with("sibling-1.0.jar")), "{paths:?}");
+    }
+
+    #[test]
+    fn the_jars_of_an_unrelated_sibling_are_not_returned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        file(&root.join("pom.xml"));
+        // One sibling holds the jar that was asked for, the other one a jar of
+        // its own: that one is none of the plugin's business.
+        file(&root.join("sibling/target/sibling-1.0.jar"));
+        file(&root.join("other/target/other-2.0.jar"));
+        let graph = BuildGraph {
+            maven: vec![module("app", "1.0", "app", vec![dependency("sibling", "1.0")])],
+            gradle: Vec::new(),
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        let paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("sibling-1.0.jar")), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("other-2.0.jar")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_module_at_the_root_of_its_scope_does_not_scan_outside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        // A jar of the artifact, outside the project: it is not the project's.
+        file(&tmp.path().join("outside/target/sibling-1.0.jar"));
+        let graph = BuildGraph {
+            maven: vec![module("app", "1.0", "", vec![dependency("sibling", "1.0")])],
+            gradle: Vec::new(),
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        assert!(artifacts.is_empty(), "{artifacts:?}");
+    }
+
+    #[test]
+    fn a_reserved_or_invalid_classifier_of_a_reactor_module_has_no_jar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        file(&root.join("core/target/core-1.0.jar"));
+        file(&root.join("core/target/core-1.0-sources.jar"));
+        let mut sources = dependency("core", "1.0");
+        sources.classifier = Some("sources".into());
+        let mut evil = dependency("core", "1.0");
+        evil.classifier = Some("../evil".into());
+        let graph = BuildGraph {
+            maven: vec![module("app", "1.0", "", vec![sources, evil]), module("core", "1.0", "core", Vec::new())],
+            gradle: Vec::new(),
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        assert!(artifacts.is_empty(), "{artifacts:?}");
     }
 
     #[test]

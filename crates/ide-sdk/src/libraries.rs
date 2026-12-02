@@ -786,7 +786,7 @@ fn valid_parts(parts: &[&str]) -> bool {
 
 /// A classifier is one safe part of a file name, and not one of the reserved
 /// attachments (the sources and the javadoc of the jar).
-fn valid_classifier(classifier: &str) -> bool {
+pub fn valid_classifier(classifier: &str) -> bool {
     valid_parts(&[classifier]) && !matches!(classifier, "sources" | "javadoc")
 }
 
@@ -875,16 +875,21 @@ fn newest_snapshot_jar(dir: &Path, artifact: &str, base: &str, classifier: Optio
 /// `<timestamp>-<build>`, with the classifier of the jar when it asks for one:
 /// the name a snapshot fetched from a repository carries.
 fn is_snapshot_name(rest: &str, classifier: Option<&str>) -> bool {
+    // The classifier is stripped first: it may hold hyphens of its own.
+    let rest = match classifier {
+        Some(classifier) => match rest.strip_suffix(&format!("-{classifier}")) {
+            Some(rest) => rest,
+            None => return false,
+        },
+        None => rest,
+    };
     let mut parts = rest.split('-');
     let Some(timestamp) = parts.next() else { return false };
     let Some(build) = parts.next() else { return false };
     if !is_timestamp(timestamp) || build.is_empty() || !build.chars().all(|c| c.is_ascii_digit()) {
         return false;
     }
-    match classifier {
-        Some(classifier) => parts.next() == Some(classifier) && parts.next().is_none(),
-        None => parts.next().is_none(),
-    }
+    parts.next().is_none()
 }
 
 /// `20240101.120000`: a date and a time.
@@ -1907,5 +1912,17 @@ mod maven_tests {
 
         let jar = maven_binary_jar(repo, "com.example", "lib", "1.0-SNAPSHOT", Some("tests")).unwrap();
         assert!(jar.ends_with("lib-1.0-20240101.130000-2-tests.jar"), "{}", jar.display());
+    }
+
+    #[test]
+    fn the_timestamped_snapshot_of_a_classifier_with_hyphens_is_picked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let dir = repo.join("com/example/lib/1.0-SNAPSHOT");
+        file(&dir.join("lib-1.0-20240101.120000-1.jar"), 1);
+        file(&dir.join("lib-1.0-20240101.130000-2-foo-bar.jar"), 2);
+
+        let jar = maven_binary_jar(repo, "com.example", "lib", "1.0-SNAPSHOT", Some("foo-bar")).unwrap();
+        assert!(jar.ends_with("lib-1.0-20240101.130000-2-foo-bar.jar"), "{}", jar.display());
     }
 }
