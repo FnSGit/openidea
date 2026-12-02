@@ -443,7 +443,9 @@ fn stored_projects() -> Result<Vec<StoredProject>, Error> {
     let keys = host::storage::keys(KEY_PREFIX)?;
     let mut projects: BTreeMap<String, StoredProject> = BTreeMap::new();
     for key in keys {
-        let Some(rest) = key.strip_prefix(KEY_PREFIX) else { continue };
+        // The key of a project is "<prefix>:<project-hash>:…": the hash is
+        // what tells the projects of the storage apart.
+        let Some(rest) = key.strip_prefix(KEY_PREFIX).and_then(|rest| rest.strip_prefix(':')) else { continue };
         let Some((project, _)) = rest.split_once(':') else { continue };
         let entry = projects.entry(project.to_owned()).or_insert_with(|| StoredProject {
             hash: project.to_owned(),
@@ -888,5 +890,45 @@ mod tests {
         // The index in memory is still there.
         assert_eq!(index.find("/project", "com.acme.UserMapper", "findById").len(), 1);
         assert_eq!(index.find_class("/project", "com.acme.UserMapper").len(), 2);
+    }
+
+    #[test]
+    fn keeps_the_unchanged_jars_of_a_project_when_another_one_is_evicted() {
+        let host = MockHost::install();
+        two_jars(&host);
+        let reads = Cell::new(0);
+        let reader = |project: &Project, artifact: &BuildArtifact| {
+            reads.set(reads.get() + 1);
+            read_jar(project, artifact)
+        };
+        let mut index = ClasspathIndex::default();
+        index.ensure_with(&project("/project"), &task(), false, STORAGE_BUDGET, &reader).unwrap();
+        assert_eq!(reads.get(), 2);
+
+        // Another project takes the storage: the next index has to evict it.
+        let old = project_hash("/old");
+        host::storage::set(&format!("{KEY_PREFIX}:{old}:manifest"), "not a manifest").unwrap();
+        host::storage::set(
+            &format!("{KEY_PREFIX}:{old}:jar:{:016x}", hash("/m2/old.jar")),
+            &"x".repeat(STORAGE_BUDGET - 64),
+        )
+        .unwrap();
+
+        // `b.jar` changed, `a.jar` did not.
+        host.set_build_artifacts(vec![artifact("/m2/a.jar", "1:100"), artifact("/m2/b.jar", "2:999")]);
+        index.ensure_with(&project("/project"), &task(), false, STORAGE_BUDGET, &reader).unwrap();
+
+        // The jar that did not change keeps its key.
+        let key = jar_key("/project", "/m2/a.jar");
+        assert!(host::storage::get(&key).unwrap().is_some());
+        // The manifest still resolves it.
+        let raw = host::storage::get(&manifest_key("/project")).unwrap().unwrap();
+        let manifest: Manifest = serde_json::from_str(&raw).unwrap();
+        assert!(manifest.artifacts.iter().any(|artifact| artifact.path == "/m2/a.jar" && artifact.key == key));
+
+        // Another instance loads it from the storage: the jar is not read again.
+        let mut fresh = ClasspathIndex::default();
+        fresh.ensure_with(&project("/project"), &task(), false, STORAGE_BUDGET, &reader).unwrap();
+        assert_eq!(reads.get(), 3);
     }
 }
