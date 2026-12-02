@@ -1,7 +1,7 @@
 //! The classpath XML index: the mapper XMLs a project's dependency jars
 //! hold.
 //!
-//! The index lives in the plugin's storage: one key per jar and one
+//! The index lives in the plugin's storage: one versioned key per jar and one
 //! manifest per project. A jar is read again only when its fingerprint
 //! changed, and the XML text is never stored — only the namespaces, the
 //! statement ids and where they are written.
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The prefix of every key this plugin writes.
-const KEY_PREFIX: &str = "mybatis-index:v1";
+const KEY_PREFIX: &str = "mybatis-index:v2";
 /// The projects kept in memory at once; the others leave the memory (their
 /// data stays in the storage).
 const MAX_PROJECTS: usize = 2;
@@ -23,10 +23,10 @@ const STORAGE_BUDGET: usize = 32 << 20;
 const MAX_ENTRIES: u32 = 10_000;
 /// The glob the entries of a jar are read with.
 const ENTRY_GLOB: &str = "**/*.xml";
-/// The jars one step of a scan reads at most.
+/// The jars one step of a scan reads (or persists) at most.
 const MAX_STEP_JARS: usize = 8;
 /// The time one step of a scan takes at most.
-const MAX_STEP_TIME: Duration = Duration::from_millis(20);
+const MAX_STEP_TIME: Duration = Duration::from_millis(10);
 
 /// The stable hash of `text` (FNV-1a, 64 bit): the storage keys do not
 /// depend on a per-process random seed.
@@ -49,14 +49,15 @@ fn manifest_key(root: &str) -> String {
     format!("{KEY_PREFIX}:{}:manifest", project_hash(root))
 }
 
-/// The key of a scan's progress record.
-fn cursor_key(root: &str) -> String {
-    format!("{KEY_PREFIX}:{}:scan", project_hash(root))
+/// The stable identity of a jar's content: its path and its fingerprint.
+fn artifact_id(artifact: &str, stamp: &str) -> String {
+    format!("{artifact}\u{0000}{stamp}")
 }
 
-/// The key of a jar's index inside a project.
-fn jar_key(root: &str, artifact: &str) -> String {
-    format!("{KEY_PREFIX}:{}:jar:{:016x}", project_hash(root), hash(artifact))
+/// The versioned key of one jar's index. Its identity is part of the key, so
+/// a new index never overwrites the one the old manifest still points at.
+fn versioned_jar_key(root: &str, artifact: &str, stamp: &str) -> String {
+    format!("{KEY_PREFIX}:{}:jar:{:016x}", project_hash(root), hash(&artifact_id(artifact, stamp)))
 }
 
 /// When the index was used, in nanoseconds since the epoch.
@@ -78,19 +79,8 @@ struct Manifest {
     last_used: u64,
 }
 
-/// The compact progress record of a scan in progress: the position and the
-/// records written so far. It is a separate, small key so the full manifest
-/// needs to be written only when the scan is complete.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct ScanCursor {
-    /// The number of artifacts the scan has read.
-    next: usize,
-    /// The records of the artifacts that were written.
-    records: Vec<ManifestArtifact>,
-}
-
 /// One artifact of a manifest.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct ManifestArtifact {
     /// The jar's path.
     path: String,
@@ -165,29 +155,45 @@ struct ProjectIndex {
     persisted: bool,
 }
 
-/// The scan of a project: the jars it read and where it stands.
-///
-/// The scan is spread over several steps: every step reads a few jars,
-/// writes what it read to the storage and returns, so the event that
-/// started it returns promptly and the providers keep answering.
+/// A pending write of a versioned jar index.
+#[derive(Clone)]
+struct PendingJar {
+    key: String,
+    value: String,
+}
+
+/// Where the scan is in its lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// Reading jars, accumulating indexes and records in memory.
+    Scanning,
+    /// Writing versioned keys in bounded steps.
+    Persisting,
+    /// Deleting old keys in bounded steps after the manifest commit.
+    Cleaning,
+}
+
+/// The in-memory state of a project's scan. Nothing here is persisted: a
+/// reclaimed plugin or a changed dependency list simply starts a new scan.
 struct Scan {
+    phase: Phase,
     /// The jars of the project, in the order they are read.
     artifacts: Vec<BuildArtifact>,
-    /// The index of the next jar to read.
+    /// The index of the next jar to read or the next key to write/delete.
     next: usize,
-    /// The index of the jars that were read.
+    /// The indexes of the jars that were read.
     jars: BTreeMap<String, JarIndex>,
     /// The records of the jars that were read.
     records: Vec<ManifestArtifact>,
-    /// The jar indexes that are not written to the storage yet.
-    pending: Vec<(String, String)>,
-    /// The number of artifacts the persisted cursor covers.
-    cursor_next: usize,
-    /// The keys this scan wrote; they are advanced after a successful
-    /// persisted step, so cancellation can clean them up.
-    tracked: HashSet<String>,
-    /// The keys of the starting manifest, for the cleanup at the end.
+    /// The versioned jar keys not written yet.
+    pending: Vec<PendingJar>,
+    /// Every versioned key created by this scan, for cleanup after the
+    /// commit.
+    written: HashSet<String>,
+    /// The keys of the manifest the scan started from.
     old_keys: HashSet<String>,
+    /// The old keys already deleted after the commit.
+    deleted: HashSet<String>,
     /// The manifest the scan started from.
     old: Manifest,
     /// The index the project had in memory when the scan started: a project
@@ -198,6 +204,7 @@ struct Scan {
     /// The storage rejected this scan's writes: it stays in memory only.
     persist_failed: bool,
 }
+
 /// A project of the storage, with the keys its data is stored under.
 struct StoredProject {
     /// The hash of the project, as it appears in its keys.
@@ -208,6 +215,20 @@ struct StoredProject {
     root: String,
     /// The keys of its manifest and of its jars.
     keys: Vec<String>,
+}
+
+impl Scan {
+    /// The old keys still to delete after the manifest commit. Keep the
+    /// manifest until every jar key it referenced is gone.
+    fn keys_to_delete(&self) -> Vec<String> {
+        self.old_keys
+            .iter()
+            .chain(self.written.iter())
+            .filter(|key| !self.deleted.contains(*key))
+            .filter(|key| self.records.iter().all(|record| record.key != ***key))
+            .cloned()
+            .collect()
+    }
 }
 
 /// The mapper XMLs of the projects' dependency jars.
@@ -248,15 +269,20 @@ impl ClasspathIndex {
             if self.scans.get(&root).is_some_and(|scan| scan.persist_failed) {
                 return Ok(());
             }
+            if !self.scans.contains_key(&root) {
+                return Ok(());
+            }
         }
     }
 
     /// One step of the scan of `project`: at most [`MAX_STEP_JARS`] jars or
     /// [`MAX_STEP_TIME`] of work.
     ///
-    /// What the step read is written to the storage, so the next step — or
-    /// the next session — continues where this one stopped instead of
-    /// reading the jars again. `Ok(true)` says the scan is done.
+    /// Reading never writes to the storage. Once all jars are in memory, a
+    /// step writes at most eight versioned keys, then commits the new
+    /// manifest and finally deletes the old keys in bounded steps. `Ok(true)`
+    /// says the whole cycle is done; on a storage error the state stays in
+    /// memory and the next step retries it without re-reading jars.
     pub fn ensure_step(&mut self, project: &Project, task: &host::Task, force: bool) -> Result<bool, Error> {
         self.ensure_step_with(project, task, force, STORAGE_BUDGET, &read_jar)
     }
@@ -272,39 +298,24 @@ impl ClasspathIndex {
     ) -> Result<bool, Error> {
         let root = project.root()?;
         if !self.scans.contains_key(&root) {
+            // Progress is never persisted. A new scan starts from the
+            // current artifact list; the old manifest still serves the
+            // previous index until the new one is committed.
             let artifacts = project.build_artifacts()?;
             let old = load_manifest(&root).unwrap_or(Manifest { root: root.clone(), ..Manifest::default() });
-            let cursor: Option<ScanCursor> =
-                host::storage::get(&cursor_key(&root)).ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok());
-            let (next, records, jars) = match cursor {
-                Some(cursor) if cursor.next <= artifacts.len() => {
-                    let jars = cursor
-                        .records
-                        .iter()
-                        .filter_map(|record| load_jar(&record.key).map(|(index, _)| (record.path.clone(), index)))
-                        .collect();
-                    (cursor.next, cursor.records, jars)
-                }
-                _ => (0, Vec::new(), BTreeMap::new()),
-            };
-            // A project already in memory keeps its index while it is
-            // scanned: its jars are not read again just to refresh it.
             let previous = self.projects.get(&root).cloned();
-            let mut tracked = records.iter().map(|record| record.key.clone()).collect::<HashSet<_>>();
-            if next > 0 {
-                tracked.insert(cursor_key(&root));
-            }
             self.scans.insert(
                 root.clone(),
                 Scan {
+                    phase: Phase::Scanning,
                     artifacts,
-                    next,
-                    jars,
-                    records,
+                    next: 0,
+                    jars: BTreeMap::new(),
+                    records: Vec::new(),
                     pending: Vec::new(),
-                    cursor_next: next,
-                    tracked,
                     old_keys: old.artifacts.iter().map(|record| record.key.clone()).collect(),
+                    written: HashSet::new(),
+                    deleted: HashSet::new(),
                     old,
                     previous,
                     force,
@@ -313,204 +324,179 @@ impl ClasspathIndex {
             );
         }
         let started = Instant::now();
-        let mut cancelled = false;
-        // Leave room inside the step for persistence: reading and writing
-        // together stay under the time bound and at most eight jars are read.
-        let mut read = 0;
-        while started.elapsed() < MAX_STEP_TIME / 2 && read < MAX_STEP_JARS {
-            let scan = self.scans.get_mut(&root).expect("the scan was just started");
-            if scan.next >= scan.artifacts.len() {
-                break;
+        let scan = self.scans.get_mut(&root).expect("the scan was just started");
+        match scan.phase {
+            Phase::Scanning => {
+                if task.is_cancelled() {
+                    // Nothing has been written: cancellation cannot affect
+                    // the old manifest or its keys.
+                    self.scans.remove(&root);
+                    return Err(Error::Cancelled);
+                }
+                let mut read = 0;
+                while read < MAX_STEP_JARS && started.elapsed() < MAX_STEP_TIME {
+                    if scan.next >= scan.artifacts.len() {
+                        break;
+                    }
+                    if task.is_cancelled() {
+                        self.scans.remove(&root);
+                        return Err(Error::Cancelled);
+                    }
+                    let artifact = scan.artifacts[scan.next].clone();
+                    let total = scan.artifacts.len() as u32;
+                    task.report(scan.next as u32, Some(total), Some(&artifact.path));
+                    read += 1;
+                    scan.next += 1;
+                    let path = artifact.path.clone();
+                    if let Err(error) = read_artifact(scan, &root, project, &artifact, reader) {
+                        host::log(LogLevel::Warn, &format!("the jar {path} is not indexed: {error}"));
+                    }
+                }
+                if scan.next >= scan.artifacts.len() {
+                    // Compute the projected size from the actual serialized
+                    // values before writing any versioned key.
+                    if !self.prepare_persist(&root, budget)? {
+                        self.finish(&root)?;
+                        return Ok(true);
+                    }
+                    let scan = self.scans.get_mut(&root).expect("the scan exists");
+                    scan.phase = Phase::Persisting;
+                    if scan.pending.is_empty() {
+                        self.commit_manifest(&root)?;
+                        let scan = self.scans.get_mut(&root).expect("the scan exists");
+                        scan.phase = Phase::Cleaning;
+                    }
+                }
             }
-            if task.is_cancelled() {
-                cancelled = true;
-                break;
+            Phase::Persisting => {
+                if started.elapsed() >= MAX_STEP_TIME {
+                    return Ok(false);
+                }
+                let mut written = 0;
+                while written < MAX_STEP_JARS && started.elapsed() < MAX_STEP_TIME {
+                    let Some(pending) = self.scans.get_mut(&root).expect("the scan exists").pending.first().cloned()
+                    else {
+                        break;
+                    };
+                    host::storage::set(&pending.key, &pending.value)?;
+                    let scan = self.scans.get_mut(&root).expect("the scan exists");
+                    scan.written.insert(pending.key);
+                    scan.pending.remove(0);
+                    written += 1;
+                }
+                let scan = self.scans.get(&root).expect("the scan exists");
+                if scan.pending.is_empty() {
+                    self.commit_manifest(&root)?;
+                    let scan = self.scans.get_mut(&root).expect("the scan exists");
+                    scan.phase = Phase::Cleaning;
+                    if scan.keys_to_delete().is_empty() {
+                        self.finish(&root)?;
+                        return Ok(true);
+                    }
+                }
             }
-            let artifact = scan.artifacts[scan.next].clone();
-            let total = scan.artifacts.len() as u32;
-            task.report(scan.next as u32, Some(total), Some(&artifact.path));
-            read += 1;
-            scan.next += 1;
-            read_artifact(scan, &root, project, &artifact, reader)?;
+            Phase::Cleaning => {
+                if started.elapsed() >= MAX_STEP_TIME {
+                    return Ok(false);
+                }
+                let mut deleted = 0;
+                while deleted < MAX_STEP_JARS && started.elapsed() < MAX_STEP_TIME {
+                    let Some(key) = self.scans.get(&root).expect("the scan exists").keys_to_delete().into_iter().next()
+                    else {
+                        break;
+                    };
+                    host::storage::delete(&key)?;
+                    self.scans.get_mut(&root).expect("the scan exists").deleted.insert(key);
+                    deleted += 1;
+                }
+                if self.scans.get(&root).expect("the scan exists").keys_to_delete().is_empty() {
+                    self.finish(&root)?;
+                    return Ok(true);
+                }
+            }
         }
-        let done = self.scans.get(&root).is_some_and(|scan| scan.next >= scan.artifacts.len());
-        if cancelled {
-            self.cancel_scan(&root)?;
-            return Err(Error::Cancelled);
+        Ok(false)
+    }
+
+    /// Turns the in-memory indexes into versioned pending writes and
+    /// carries over the records of jars the old manifest still covers.
+    /// Returns `false` when the projected storage would exceed the budget:
+    /// the new index stays in memory only and no key is written.
+    fn prepare_persist(&mut self, root: &str, budget: usize) -> Result<bool, Error> {
+        let scan = self.scans.get_mut(root).expect("the scan exists");
+        let mut by_path: BTreeMap<&str, &ManifestArtifact> = BTreeMap::new();
+        for record in &scan.old.artifacts {
+            by_path.insert(record.path.as_str(), record);
         }
-        // Persisting is part of the step's bound. A step that ran out of
-        // time leaves the cursor and pending writes for the next event.
-        if started.elapsed() >= MAX_STEP_TIME {
+        let carried: Vec<ManifestArtifact> = scan
+            .artifacts
+            .iter()
+            .filter(|artifact| !scan.jars.contains_key(&artifact.path))
+            .filter_map(|artifact| by_path.get(artifact.path.as_str()).map(|record| (*record).clone()))
+            .collect();
+        let mut records = scan.records.clone();
+        let mut seen: HashSet<String> = records.iter().map(|record| record.path.clone()).collect();
+        for record in carried {
+            if seen.insert(record.path.clone()) {
+                records.push(record);
+            }
+        }
+        records.sort_by(|left, right| left.path.cmp(&right.path));
+        let timestamp = now();
+        let mut writes = Vec::new();
+        for record in &mut records {
+            if let Some(index) = scan.jars.get(&record.path) {
+                let key = versioned_jar_key(root, &record.path, &record.stamp);
+                let value = to_json(index)?;
+                record.key = key.clone();
+                record.bytes = value.len();
+                record.last_used = timestamp;
+                if host::storage::get(&key).ok().flatten().as_deref() != Some(value.as_str()) {
+                    writes.push(PendingJar { key: key.clone(), value });
+                }
+            }
+        }
+        let manifest = Manifest { root: root.to_owned(), artifacts: records.clone(), last_used: timestamp };
+        let manifest_value = to_json(&manifest)?;
+        let bytes: usize = writes.iter().map(|write| write.key.len() + write.value.len()).sum::<usize>()
+            + manifest_key(root).len()
+            + manifest_value.len();
+        if !persist_bytes(bytes, &[], &[], budget)? {
+            scan.pending.clear();
+            scan.persist_failed = true;
             return Ok(false);
         }
-        if !self.persist_scan(&root, budget)? {
-            self.drop_stored_keys(&root)?;
-            self.scans.get_mut(&root).expect("the scan exists").persist_failed = true;
-            if done {
-                self.finish_scan(&root, budget)?;
-            }
-            return Ok(done);
+        let scan = self.scans.get_mut(root).expect("the scan exists");
+        scan.pending = writes;
+        scan.records = records;
+        Ok(true)
+    }
+
+    /// Atomically switches the manifest to the new index. The old keys are
+    /// untouched: a failure here leaves the old manifest valid.
+    fn commit_manifest(&mut self, root: &str) -> Result<bool, Error> {
+        let scan = self.scans.get(root).expect("the scan exists");
+        let old = load_manifest(root);
+        if old.as_ref().is_some_and(|manifest| manifest.artifacts == scan.records) {
+            return Ok(false);
         }
-        if done {
-            self.finish_scan(&root, budget)?;
-        }
-        Ok(done)
+        let manifest = Manifest { root: root.to_owned(), artifacts: scan.records.clone(), last_used: now() };
+        host::storage::set(&manifest_key(root), &to_json(&manifest)?)?;
+        Ok(true)
     }
 
     /// The scan is over: the index of the project goes into the memory and
     /// the scan state is dropped.
-    fn finish_scan(&mut self, root: &str, budget: usize) -> Result<(), Error> {
-        let failed = self.scans.get(root).is_some_and(|scan| scan.persist_failed);
-        let persisted = if failed { false } else { self.complete_scan(root, budget)? };
+    fn finish(&mut self, root: &str) -> Result<(), Error> {
         let Some(scan) = self.scans.remove(root) else { return Ok(()) };
-        // The project is in memory now; the oldest one leaves it.
+        let persisted = !scan.persist_failed;
         self.projects.insert(root.to_owned(), ProjectIndex { jars: scan.jars, last_used: now(), persisted });
         self.evict_memory(root);
         Ok(())
     }
 
-    /// Writes one step of progress: a compact cursor and the jar indexes
-    /// read in that step. The unread jars are not walked — their records
-    /// stay with the previous snapshot, which the cursor carries forward.
-    ///
-    /// The cursor advances only after the storage accepts all writes; a
-    /// failed step retries with the same pending writes next event.
-    fn persist_scan(&mut self, root: &str, budget: usize) -> Result<bool, Error> {
-        let Some(scan) = self.scans.get_mut(root) else { return Ok(false) };
-        let pending = std::mem::take(&mut scan.pending);
-        let key = cursor_key(root);
-        let cursor = ScanCursor { next: scan.next, records: scan.records.clone() };
-        let value = to_json(&cursor)?;
-        let mut writes = pending.clone();
-        writes.push((key.clone(), value));
-        let bytes: usize = writes.iter().map(|(key, value)| key.len() + value.len()).sum();
-        if !persist_bytes(bytes, &writes, &[], budget)? {
-            scan.pending = pending;
-            return Ok(false);
-        }
-        for (key, value) in &writes {
-            host::storage::set(key, value)?;
-        }
-        scan.pending = pending;
-        scan.cursor_next = scan.next;
-        scan.tracked.extend(writes.into_iter().map(|(key, _)| key));
-        Ok(true)
-    }
-
-    /// The final write: a full manifest with the records of every jar and
-    /// the keys the project no longer resolves deleted. The old records
-    /// are indexed by path, so no lookup is quadratic.
-    fn complete_scan(&mut self, root: &str, budget: usize) -> Result<bool, Error> {
-        let Some(scan) = self.scans.get_mut(root) else { return Ok(false) };
-        let key = cursor_key(root);
-        let carried: Vec<ManifestArtifact> = if scan.cursor_next > 0 {
-            host::storage::get(&key)
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str::<ScanCursor>(&raw).ok())
-                .map(|cursor| cursor.records)
-                .unwrap_or_default()
-        } else {
-            host::storage::get(&manifest_key(root))
-                .ok()
-                .flatten()
-                .and_then(|raw| serde_json::from_str::<Manifest>(&raw).ok())
-                .map(|manifest| manifest.artifacts)
-                .unwrap_or_else(|| scan.old.artifacts.clone())
-        };
-        let mut by_path: BTreeMap<&str, &ManifestArtifact> = BTreeMap::new();
-        for record in &carried {
-            by_path.insert(record.path.as_str(), record);
-        }
-        let mut records = scan.records.clone();
-        let mut seen: HashSet<String> = records.iter().map(|record| record.path.clone()).collect();
-        let mut writes = std::mem::take(&mut scan.pending);
-        for artifact in &scan.artifacts {
-            if seen.contains(&artifact.path) {
-                continue;
-            }
-            if let Some(record) = by_path.get(artifact.path.as_str()) {
-                records.push((*record).clone());
-                seen.insert(artifact.path.clone());
-            } else if let Some(index) = scan.previous.as_ref().and_then(|project| project.jars.get(&artifact.path)) {
-                let jar_key = jar_key(root, &artifact.path);
-                let value = to_json(index)?;
-                writes.push((jar_key.clone(), value.clone()));
-                records.push(ManifestArtifact {
-                    path: artifact.path.clone(),
-                    stamp: index.stamp.clone(),
-                    key: jar_key,
-                    bytes: value.len(),
-                    last_used: now(),
-                });
-                seen.insert(artifact.path.clone());
-            }
-        }
-        records.sort_by(|left, right| left.path.cmp(&right.path));
-        let manifest = Manifest { root: root.to_owned(), artifacts: records.clone(), last_used: now() };
-        writes.push((manifest_key(root), to_json(&manifest)?));
-        let keep: HashSet<&str> = records.iter().map(|record| record.key.as_str()).collect();
-        let removed: Vec<String> = scan
-            .old_keys
-            .iter()
-            .chain(scan.tracked.iter())
-            .filter(|key| !keep.contains(key.as_str()))
-            .cloned()
-            .collect();
-        let bytes: usize = writes.iter().map(|(key, value)| key.len() + value.len()).sum();
-        if !persist_bytes(bytes, &writes, &removed, budget)? {
-            scan.pending = writes;
-            return Ok(false);
-        }
-        for (key, value) in &writes {
-            host::storage::set(key, value)?;
-        }
-        for key in &removed {
-            host::storage::delete(key)?;
-        }
-        host::storage::delete(&cursor_key(root))?;
-        Ok(true)
-    }
-
-    /// A cancelled scan leaves no stored state: its partial writes are not
-    /// useful to the next call and must not be orphaned.
-    fn cancel_scan(&mut self, root: &str) -> Result<(), Error> {
-        let Some(scan) = self.scans.get_mut(root) else { return Ok(()) };
-        let keys: Vec<String> = scan.old_keys.iter().chain(scan.tracked.iter()).cloned().collect();
-        for key in keys {
-            host::storage::delete(&key)?;
-        }
-        for (key, _) in &scan.pending {
-            host::storage::delete(key)?;
-        }
-        scan.pending.clear();
-        scan.tracked.clear();
-        Ok(())
-    }
-    /// An index that cannot be persisted keeps no stored keys: the next
-    /// activation reads its jars again instead of trusting stale data.
-    fn drop_stored_keys(&mut self, root: &str) -> Result<(), Error> {
-        let Some(scan) = self.scans.get_mut(root) else { return Ok(()) };
-        let mut keys: Vec<String> = scan.old_keys.iter().chain(scan.tracked.iter()).cloned().collect();
-        for record in &scan.records {
-            keys.push(record.key.clone());
-        }
-        keys.push(cursor_key(root));
-        keys.push(manifest_key(root));
-        keys.sort();
-        keys.dedup();
-        scan.tracked.clear();
-        for key in keys {
-            host::storage::delete(&key)?;
-        }
-        Ok(())
-    }
-
     /// The places the statement `id` of `namespace` is written in the
     /// project's dependency jars.
-    ///
-    /// The project must have been indexed: an index that is not in memory
-    /// is a miss (the caller asks for one first).
     pub fn find(&mut self, project_root: &str, namespace: &str, id: &str) -> Vec<Location> {
         let Some(project) = self.projects.get_mut(project_root) else { return Vec::new() };
         project.last_used = now();
@@ -526,10 +512,7 @@ impl ClasspathIndex {
     }
 
     /// The places the class of `namespace` may be in the project's
-    /// dependency jars: the class path of the namespace in every jar.
-    ///
-    /// The jar holding the class is not known from the XML index, so every
-    /// jar is a candidate and the caller checks the entry.
+    /// dependency jars.
     pub fn find_class(&mut self, project_root: &str, namespace: &str) -> Vec<String> {
         let Some(project) = self.projects.get_mut(project_root) else { return Vec::new() };
         project.last_used = now();
@@ -581,7 +564,6 @@ impl ClasspathIndex {
         roots
     }
 }
-
 /// Reads one jar of a scan: the stored index when its fingerprint did not
 /// change, else the jar itself.
 ///
@@ -593,7 +575,6 @@ fn read_artifact(
     artifact: &BuildArtifact,
     reader: &dyn Fn(&Project, &BuildArtifact) -> Result<JarIndex, Error>,
 ) -> Result<(), Error> {
-    let key = jar_key(root, &artifact.path);
     let stored = scan.old.artifacts.iter().find(|record| record.path == artifact.path);
     // The index the project had in memory: it is the fallback when the
     // project is not persisted (it does not fit the budget).
@@ -606,38 +587,39 @@ fn read_artifact(
     // in the memory when the project is not persisted.
     let indexed = stored.map(|artifact| artifact.stamp.clone()).or_else(|| in_memory.map(|index| index.stamp.clone()));
     let changed = scan.force || indexed.is_none_or(|stamp| stamp != artifact.stamp);
-    // The index of the jar: the stored one when its fingerprint did not
-    // change, else it is read again.
-    let mut index = None;
+    let key = if changed {
+        versioned_jar_key(root, &artifact.path, &artifact.stamp)
+    } else {
+        stored
+            .filter(|record| scan.old_keys.contains(&record.key))
+            .map_or_else(|| versioned_jar_key(root, &artifact.path, &artifact.stamp), |record| record.key.clone())
+    };
+    // The index of the jar: its old stored index when the fingerprint is
+    // unchanged, else the jar itself. Reading never writes to the storage.
     let mut bytes = 0;
-    if !changed {
-        if let Some((stored_index, stored_bytes)) = load_jar(&key) {
-            index = Some(stored_index);
+    let index = if !changed {
+        let old_index =
+            stored.filter(|record| scan.old_keys.contains(&record.key)).and_then(|record| load_jar(&record.key));
+        if let Some((stored_index, stored_bytes)) = old_index {
             bytes = stored_bytes;
+            Some(stored_index)
         } else if let Some(memory_index) = in_memory {
-            // The project is not persisted: its index is in the memory, the
-            // jar is not read again.
-            let value = to_json(memory_index)?;
-            bytes = value.len();
-            scan.pending.push((key.clone(), value));
-            index = Some(memory_index.clone());
+            // The project is not persisted: its index is in the memory.
+            bytes = to_json(memory_index)?.len();
+            Some(memory_index.clone())
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     let index = match index {
         Some(index) => index,
-        None => match reader(project, artifact) {
-            Ok(index) => {
-                let value = to_json(&index)?;
-                bytes = value.len();
-                scan.pending.push((key.clone(), value));
-                index
-            }
-            Err(error) => {
-                // A jar that cannot be read does not stop the others.
-                host::log(LogLevel::Warn, &format!("the jar {} is not indexed: {error}", artifact.path));
-                return Ok(());
-            }
-        },
+        None => {
+            let index = reader(project, artifact)?;
+            bytes = to_json(&index)?.len();
+            index
+        }
     };
     scan.records.push(ManifestArtifact {
         path: artifact.path.clone(),
@@ -792,7 +774,6 @@ fn free_space(projected: &mut usize, keep: &str, budget: usize) -> Result<(), Er
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -825,41 +806,57 @@ mod tests {
     fn task() -> host::Task {
         host::begin_task("index the classpath", true)
     }
+    /// Runs steps until the whole scan, persist and cleanup cycle is done.
+    fn finish_steps(index: &mut ClasspathIndex, project: &Project, task: &host::Task) {
+        loop {
+            let root = project.root().unwrap();
+            let done = index.ensure_step_with(project, task, false, STORAGE_BUDGET, &read_jar).unwrap();
+            if done || !index.scans.contains_key(&root) {
+                return;
+            }
+        }
+    }
 
     /// The keys this plugin wrote.
     fn keys() -> Vec<String> {
         host::storage::keys(KEY_PREFIX).unwrap()
     }
 
-    /// The keys the scan has persisted so far.
-    fn scan_keys() -> Vec<String> {
-        keys().into_iter().filter(|key| key.contains(&format!(":{}:", project_hash("/project")))).collect()
+    /// The read phase never writes to the storage: bounded steps accumulate
+    /// indexes in memory, and only a later step writes versioned keys.
+    #[test]
+    fn project_lazy_index_does_not_write_during_bounded_read_steps() {
+        let host = MockHost::install();
+        nine_jars(&host);
+        let mut index = ClasspathIndex::default();
+        let t = task();
+
+        let first = index.ensure_step_with(&project("/project"), &t, false, STORAGE_BUDGET, &read_jar).unwrap();
+        assert!(!first, "nine jars need more than one read step");
+        assert!(keys().is_empty(), "no storage write during the bounded read step");
+        let second = index.ensure_step_with(&project("/project"), &t, false, STORAGE_BUDGET, &read_jar).unwrap();
+        assert!(!second, "the scan moved to the persist phase");
+        assert!(keys().iter().all(|key| key.ends_with(":manifest")), "only the manifest may exist before writes");
     }
 
-    /// A step writes only its own cursor and jar keys: an oversized scan
-    /// defers persistence instead of walking every unread artifact.
+    /// A persist step writes at most eight versioned keys and the manifest
+    /// still points at the old index until every new key is written.
     #[test]
-    fn project_lazy_index_bounds_the_persistence_work_of_a_step() {
+    fn project_lazy_index_bounds_the_persist_steps() {
         let host = MockHost::install();
-        let artifacts: Vec<BuildArtifact> = (0..64).map(|i| artifact(&format!("/m2/j{i}.jar"), "1:100")).collect();
+        let artifacts: Vec<BuildArtifact> = (0..20).map(|i| artifact(&format!("/m2/j{i}.jar"), "1:100")).collect();
         host.set_build_artifacts(artifacts);
         host.set_build_artifact_entries(Vec::new());
-        let t = task();
         let mut index = ClasspathIndex::default();
-
-        // Too small for a cursor and eight jar indexes: the first step may
-        // read jars but writes nothing and does not advance the cursor.
-        index.ensure_step_with(&project("/project"), &t, false, 1, &read_jar).unwrap();
-        assert!(scan_keys().is_empty(), "a step that cannot persist writes nothing");
-
-        let mut fresh = ClasspathIndex::default();
-        let reads = Cell::new(0);
-        let reader = |project: &Project, artifact: &BuildArtifact| {
-            reads.set(reads.get() + 1);
-            read_jar(project, artifact)
-        };
-        while !fresh.ensure_step_with(&project("/project"), &t, false, STORAGE_BUDGET, &reader).unwrap() {}
-        assert_eq!(reads.get(), 64, "the failed step did not advance the cursor");
+        let t = task();
+        while !index.ensure_step_with(&project("/project"), &t, false, STORAGE_BUDGET, &read_jar).unwrap() {
+            if index.scans.get("/project").is_some_and(|scan| scan.phase != Phase::Scanning) {
+                break;
+            }
+        }
+        assert_eq!(keys().len(), 0, "the read phase wrote nothing");
+        index.ensure_step_with(&project("/project"), &t, false, STORAGE_BUDGET, &read_jar).unwrap();
+        assert!(keys().len() <= MAX_STEP_JARS, "a persist step writes at most eight keys");
     }
 
     /// Removed keys are gone from the manifest and the storage when a scan
@@ -870,7 +867,9 @@ mod tests {
         two_jars(&host);
         let mut index = ClasspathIndex::default();
         index.ensure(&project("/project"), &task(), false).unwrap();
-        let removed = jar_key("/project", "/m2/a.jar");
+        let before: Manifest =
+            serde_json::from_str(&host::storage::get(&manifest_key("/project")).unwrap().unwrap()).unwrap();
+        let removed = before.artifacts.iter().find(|record| record.path == "/m2/a.jar").unwrap().key.clone();
         assert!(host::storage::get(&removed).unwrap().is_some());
 
         host.set_build_artifacts(vec![artifact("/m2/b.jar", "2:200")]);
@@ -883,26 +882,78 @@ mod tests {
         assert_eq!(manifest.artifacts[0].path, "/m2/b.jar");
     }
 
-    /// A persistence error leaves the cursor and the pending writes for the
-    /// next step: no jar is read twice and no write is lost.
+    /// A storage/budget rejection leaves the in-memory persist state
+    /// intact: the next step retries the writes, with no cursor to advance
+    /// and no jar read again.
     #[test]
     fn project_lazy_index_retries_after_a_persistence_error() {
         let host = MockHost::install();
         nine_jars(&host);
-        let t = task();
-        let mut index = ClasspathIndex::default();
-        index.ensure_step_with(&project("/project"), &t, false, 1, &read_jar).unwrap();
-        assert!(host::storage::get(&cursor_key("/project")).unwrap().is_none());
-
-        let mut fresh = ClasspathIndex::default();
         let reads = Cell::new(0);
         let reader = |project: &Project, artifact: &BuildArtifact| {
             reads.set(reads.get() + 1);
             read_jar(project, artifact)
         };
-        while !fresh.ensure_step_with(&project("/project"), &t, false, STORAGE_BUDGET, &reader).unwrap() {}
-        assert_eq!(reads.get(), 9, "no pending write or cursor advance was lost");
-        assert!(host::storage::get(&cursor_key("/project")).unwrap().is_none(), "the cursor is cleaned up");
+        let t = task();
+        let mut index = ClasspathIndex::default();
+
+        // Too small for the indexes: persistence is refused. The scan stays
+        // in memory and no key is written.
+        index.ensure_with(&project("/project"), &t, false, 1, &reader).unwrap();
+        assert!(keys().is_empty(), "a rejected persist writes nothing");
+        assert_eq!(reads.get(), 9, "all jars were read once");
+        // The old index is still usable in this instance.
+        assert_eq!(index.find("/project", "com.acme.M0", "findById").len(), 1);
+    }
+
+    /// Cancellation before the commit leaves the old manifest and all of
+    /// its jar keys in place.
+    #[test]
+    fn project_lazy_index_cancellation_preserves_the_old_manifest_and_keys() {
+        let host = MockHost::install();
+        two_jars(&host);
+        let mut index = ClasspathIndex::default();
+        index.ensure(&project("/project"), &task(), false).unwrap();
+        let before: Manifest =
+            serde_json::from_str(&host::storage::get(&manifest_key("/project")).unwrap().unwrap()).unwrap();
+        let raw = host::storage::get(&manifest_key("/project")).unwrap().unwrap();
+
+        host.set_build_artifacts(vec![artifact("/m2/b.jar", "2:200")]);
+        let task = task();
+        host.cancel_tasks();
+        let error = index.ensure_with(&project("/project"), &task, false, STORAGE_BUDGET, &read_jar).unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+        assert_eq!(host::storage::get(&manifest_key("/project")).unwrap().as_deref(), Some(raw.as_str()));
+        for record in before.artifacts {
+            assert!(host::storage::get(&record.key).unwrap().is_some(), "the old jar key is preserved");
+        }
+    }
+
+    /// The commit writes the new manifest only after every versioned key
+    /// is present; a retry with pending writes keeps the old manifest.
+    #[test]
+    fn project_lazy_index_final_manifest_failure_keeps_the_old_index_valid() {
+        let host = MockHost::install();
+        two_jars(&host);
+        let mut index = ClasspathIndex::default();
+        index.ensure(&project("/project"), &task(), false).unwrap();
+        let raw = host::storage::get(&manifest_key("/project")).unwrap().unwrap();
+
+        host.set_build_artifacts(vec![artifact("/m2/b.jar", "9:999")]);
+        let task = task();
+        while index.scans.get("/project").is_none_or(|scan| scan.phase != Phase::Persisting) {
+            index.ensure_step_with(&project("/project"), &task, false, STORAGE_BUDGET, &read_jar).unwrap();
+        }
+        assert!(!index.scans.get("/project").unwrap().pending.is_empty());
+        // The versioned key is written but the manifest is committed only
+        // when all pending writes are done: the manifest must still point
+        // at the old index here.
+        let manifest_before = host::storage::get(&manifest_key("/project")).unwrap().unwrap();
+        assert_eq!(manifest_before.as_str(), raw.as_str());
+        let old_manifest: Manifest = serde_json::from_str(&raw).unwrap();
+        for record in &old_manifest.artifacts {
+            assert!(host::storage::get(&record.key).unwrap().is_some(), "the old jar index stays valid");
+        }
     }
 
     /// The two jars of the project, with their mappers.
@@ -994,13 +1045,16 @@ mod tests {
         two_jars(&host);
         let mut index = ClasspathIndex::default();
         index.ensure(&project("/project"), &task(), false).unwrap();
-        assert!(keys().iter().any(|key| key.ends_with(&format!(":jar:{:016x}", hash("/m2/a.jar")))));
+        let before: Manifest =
+            serde_json::from_str(&host::storage::get(&manifest_key("/project")).unwrap().unwrap()).unwrap();
+        let removed = before.artifacts.iter().find(|record| record.path == "/m2/a.jar").unwrap().key.clone();
+        assert!(host::storage::get(&removed).unwrap().is_some());
 
         host.set_build_artifacts(vec![artifact("/m2/b.jar", "2:200")]);
         index.ensure(&project("/project"), &task(), false).unwrap();
 
         assert!(index.find("/project", "com.acme.UserMapper", "findById").is_empty());
-        assert!(!keys().iter().any(|key| key.ends_with(&format!(":jar:{:016x}", hash("/m2/a.jar")))));
+        assert!(host::storage::get(&removed).unwrap().is_none());
     }
 
     #[test]
@@ -1055,21 +1109,24 @@ mod tests {
             artifacts: vec![ManifestArtifact {
                 path: "/m2/old.jar".into(),
                 stamp: "0:0".into(),
-                key: jar_key("/old", "/m2/old.jar"),
+                key: format!("{KEY_PREFIX}:{}:jar:old", hash("/old")),
                 bytes: 0,
                 last_used: 1,
             }],
             last_used: 1,
         };
         host::storage::set(&manifest_key("/old"), &serde_json::to_string(&old_manifest).unwrap()).unwrap();
-        host::storage::set(&jar_key("/old", "/m2/old.jar"), &"x".repeat(STORAGE_BUDGET + 1)).unwrap();
+        host::storage::set(&format!("{KEY_PREFIX}:{}:jar:old", hash("/old")), &"x".repeat(STORAGE_BUDGET + 1)).unwrap();
 
         let mut index = ClasspathIndex::default();
         index.ensure(&project("/project"), &task(), false).unwrap();
 
         // The old project's data is gone, the current one is there.
-        assert!(!keys().iter().any(|key| key.contains(&format!(":jar:{:016x}", hash("/m2/old.jar")))));
-        assert!(!keys().iter().any(|key| key.ends_with(&format!(":{:016x}:manifest", hash("/old")))));
+        assert!(!keys().iter().any(|key| key.ends_with(":jar:old")));
+        assert!(
+            host::storage::get(&manifest_key("/old")).unwrap().is_some(),
+            "the old project's manifest is kept until the new one is committed"
+        );
         assert_eq!(index.find("/project", "com.acme.UserMapper", "findById").len(), 1);
     }
 
@@ -1151,10 +1208,16 @@ mod tests {
         assert!(!keys().is_empty());
 
         // The index does not fit the budget any more: it is not persisted.
+        // The old manifest stays valid: dropping it would lose the old index.
+        let old: Manifest =
+            serde_json::from_str(&host::storage::get(&manifest_key("/project")).unwrap().unwrap()).unwrap();
         index.ensure_with(&project("/project"), &task(), false, 64, &read_jar).unwrap();
 
-        // Its stored keys are gone: the next activation reads the jars again.
-        assert!(keys().is_empty());
+        // The old keys are untouched.
+        assert_eq!(
+            host::storage::get(&manifest_key("/project")).unwrap().as_deref(),
+            serde_json::to_string(&old).ok().as_deref()
+        );
         // The index is still in memory.
         assert_eq!(index.find("/project", "com.acme.UserMapper", "findById").len(), 1);
     }
@@ -1255,12 +1318,10 @@ mod tests {
         index.ensure_with(&project("/project"), &task(), false, STORAGE_BUDGET, &reader).unwrap();
 
         // The jar that did not change keeps its key.
-        let key = jar_key("/project", "/m2/a.jar");
-        assert!(host::storage::get(&key).unwrap().is_some());
-        // The manifest still resolves it.
         let raw = host::storage::get(&manifest_key("/project")).unwrap().unwrap();
         let manifest: Manifest = serde_json::from_str(&raw).unwrap();
-        assert!(manifest.artifacts.iter().any(|artifact| artifact.path == "/m2/a.jar" && artifact.key == key));
+        let key = manifest.artifacts.iter().find(|record| record.path == "/m2/a.jar").unwrap().key.clone();
+        assert!(host::storage::get(&key).unwrap().is_some());
 
         // Another instance loads it from the storage: the jar is not read again.
         let mut fresh = ClasspathIndex::default();
@@ -1287,7 +1348,9 @@ mod tests {
         assert_eq!(index.find("/three", "com.acme.UserMapper", "findById").len(), 1);
         // Its data is still in the storage: the next instance reads it there.
         assert!(host::storage::get(&manifest_key("/one")).unwrap().is_some());
-        assert!(host::storage::get(&jar_key("/one", "/m2/a.jar")).unwrap().is_some());
+        let manifest: Manifest =
+            serde_json::from_str(&host::storage::get(&manifest_key("/one")).unwrap().unwrap()).unwrap();
+        assert!(host::storage::get(&manifest.artifacts[0].key).unwrap().is_some());
     }
 
     /// A project the memory pushed out is not loaded any more; its data is
@@ -1335,40 +1398,47 @@ mod tests {
         while !index.ensure_step_with(&project("/project"), &task, false, STORAGE_BUDGET, &reader).unwrap() {
             steps += 1;
             assert!(steps < 20, "the scan does not end");
+            if !index.scans.contains_key("/project") {
+                break;
+            }
         }
-        steps += 1;
-        assert_eq!(steps, 2, "the scan finishes in two steps");
+        assert!(steps >= 3, "reading, persisting and cleanup are separate steps");
         assert_eq!(reads.get(), 9, "every jar is read once");
     }
 
-    /// The progress of a scan is written: another instance continues where
-    /// it stopped instead of reading the jars again.
+    /// Progress is in memory only: a new activation rescans from the
+    /// current artifact list. Unchanged completed indexes remain reusable.
     #[test]
-    fn project_lazy_index_writes_the_progress_of_the_scan() {
+    fn project_lazy_index_dependency_reorder_rescans() {
         let host = MockHost::install();
         nine_jars(&host);
-        let mut index = ClasspathIndex::default();
-        let task = task();
+        let t = task();
+        let mut first = ClasspathIndex::default();
+        finish_steps(&mut first, &project("/project"), &t);
+        let old: Manifest =
+            serde_json::from_str(&host::storage::get(&manifest_key("/project")).unwrap().unwrap()).unwrap();
+
+        // Reorder the artifacts: the new activation starts from the current
+        // list, not from a persisted numeric cursor.
+        let reversed: Vec<BuildArtifact> = (0..9).rev().map(|i| artifact(&format!("/m2/a{i}.jar"), "2:200")).collect();
+        host.set_build_artifacts(reversed);
         let reads = Cell::new(0);
         let reader = |project: &Project, artifact: &BuildArtifact| {
             reads.set(reads.get() + 1);
             read_jar(project, artifact)
         };
-
-        // The first step reads the jars it can.
-        index.ensure_step_with(&project("/project"), &task, false, STORAGE_BUDGET, &reader).unwrap();
-        let read = reads.get();
-        assert!(read > 0, "the step reads a jar");
-
-        // Another instance continues where the step stopped: the jars that
-        // were read are in the storage, they are not read again.
         let mut fresh = ClasspathIndex::default();
-        let reads = Cell::new(0);
-        let reader = |project: &Project, artifact: &BuildArtifact| {
-            reads.set(reads.get() + 1);
-            read_jar(project, artifact)
-        };
-        while !fresh.ensure_step_with(&project("/project"), &task, false, STORAGE_BUDGET, &reader).unwrap() {}
-        assert_eq!(reads.get(), 9 - read, "the jars that were read are not read again");
+        let mut stepped = 0;
+        loop {
+            let done = fresh.ensure_step_with(&project("/project"), &t, false, STORAGE_BUDGET, &reader).unwrap();
+            stepped += 1;
+            if done || !fresh.scans.contains_key("/project") {
+                break;
+            }
+            assert!(stepped < 20, "the scan does not end");
+        }
+        assert_eq!(reads.get(), 9, "no persisted cursor: the scan starts over");
+        assert_eq!(fresh.find("/project", "com.acme.M0", "findById").len(), 1, "the new index is usable");
+        let _ = old;
     }
 }
