@@ -545,9 +545,9 @@ fn locals(toks: &[Tok], lo: usize, hi: usize) -> Vec<Var> {
             i += 1;
             continue;
         }
-        if at_start && let Some((vars, next)) = var_decls(toks, i, hi) {
-            out.extend(vars);
-            i = next;
+        if at_start && let Some(decl) = var_decls(toks, i, hi) {
+            out.extend(decl.vars);
+            i = decl.end;
             at_start = false;
             continue;
         }
@@ -557,12 +557,22 @@ fn locals(toks: &[Tok], lo: usize, hi: usize) -> Vec<Var> {
     out
 }
 
-/// The variables declared at the start of a statement, and the index of the
-/// statement's semicolon.
+/// The variables a statement declares at its start.
+struct Decl {
+    /// The variables the statement declares.
+    vars: Vec<Var>,
+    /// The indexes of the `=` tokens that initialize the declarators: they
+    /// initialize a variable, they do not reassign one.
+    equals: Vec<usize>,
+    /// The index of the token that ends the statement.
+    end: usize,
+}
+
+/// The variables declared at the start of a statement.
 ///
 /// A statement may declare more than one variable (`String a = "x", b;`):
 /// every name is read on its own, with its own value.
-fn var_decls(toks: &[Tok], i: usize, hi: usize) -> Option<(Vec<Var>, usize)> {
+fn var_decls(toks: &[Tok], i: usize, hi: usize) -> Option<Decl> {
     let mut j = i;
     let is_final = toks.get(j).is_some_and(|t| t.kind == Kind::Ident && t.text == "final");
     if is_final {
@@ -585,6 +595,7 @@ fn var_decls(toks: &[Tok], i: usize, hi: usize) -> Option<(Vec<Var>, usize)> {
         j += 2;
     }
     let mut vars: Vec<Var> = Vec::new();
+    let mut equals: Vec<usize> = Vec::new();
     loop {
         let name = toks.get(j)?;
         if name.kind != Kind::Ident {
@@ -594,6 +605,7 @@ fn var_decls(toks: &[Tok], i: usize, hi: usize) -> Option<(Vec<Var>, usize)> {
         j += 1;
         let mut value = None;
         if toks.get(j).is_some_and(|t| t.is('=')) {
+            equals.push(j);
             let start = j + 1;
             let end = declarator_end(toks, start, hi);
             value = single_literal(toks, start, end);
@@ -606,7 +618,7 @@ fn var_decls(toks: &[Tok], i: usize, hi: usize) -> Option<(Vec<Var>, usize)> {
         }
         j += 1;
     }
-    Some((vars, j))
+    Some(Decl { vars, equals, end: j })
 }
 
 fn is_modifier(t: &Tok) -> bool {
@@ -1039,8 +1051,9 @@ pub fn statement_refs(text: &str, method_name: &str) -> Vec<StatementRef> {
 /// The walk follows the method body in order: a declaration or an assignment
 /// changes what the names around it hold, so a key is read with the values
 /// the method has at that point. A call is read wherever it stands — also
-/// inside another call's arguments — and every call is read once. The names a
-/// block declares are gone when the block ends.
+/// inside another call's arguments and inside a declaration's initializer —
+/// and every call is read once. The names a block declares are gone when the
+/// block ends.
 fn statements_in(
     toks: &[Tok],
     lo: usize,
@@ -1056,6 +1069,8 @@ fn statements_in(
         scope.declare(param);
     }
     let mut blocks: Vec<Block> = Vec::new();
+    // The `=` tokens that initialize a declarator: they are not assignments.
+    let mut declarator_equals: BTreeSet<usize> = BTreeSet::new();
     let mut out: Vec<StatementRef> = Vec::new();
     let mut i = lo;
     let mut at_start = true;
@@ -1084,18 +1099,24 @@ fn statements_in(
             }
         }
         // A declaration at the start of a statement.
-        if at_start && let Some((vars, next)) = var_decls(toks, i, hi) {
-            for var in &vars {
+        if at_start && let Some(decl) = var_decls(toks, i, hi) {
+            for var in &decl.vars {
                 scope.declare(var);
             }
-            i = next;
+            // A declarator's `=` initializes the variable it belongs to; it
+            // does not reassign it.
+            declarator_equals.extend(decl.equals);
+            // The declaration is walked on: an initializer may call a
+            // helper, and that call names a statement too.
             at_start = false;
+            i += 1;
             continue;
         }
         // An assignment: what the name holds afterwards is not known.
         if t.kind == Kind::Ident
             && toks.get(i + 1).is_some_and(|n| n.is('='))
             && !toks.get(i + 2).is_some_and(|n| n.is('='))
+            && !declarator_equals.contains(&(i + 1))
         {
             scope.assign(&t.text);
             i += 1;
@@ -1832,6 +1853,41 @@ public non-sealed class OrderRepository {
 
     public void save() {
         final String key = "com.acme.Mapper.selectById", other = "x";
+        daoSupport.update(key, order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "selectById");
+    }
+
+    #[test]
+    fn reads_a_call_inside_a_local_variable_initializer() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        String value = daoSupport.selectOne("com.acme.Mapper.selectById");
+        daoSupport.update(value, order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "selectById");
+    }
+
+    #[test]
+    fn a_declaration_is_not_a_reassignment() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+    private final String key = "com.acme.Mapper.insertOrder";
+
+    public void save() {
+        final String key = "com.acme.Mapper.selectById";
         daoSupport.update(key, order);
     }
 }
