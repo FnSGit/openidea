@@ -357,7 +357,7 @@ fn sibling_jars(
         if !path.is_dir() || path == module_dir {
             continue;
         }
-        if let Some(jar) = sibling_jar(&path.join("target"), artifact, &preferred) {
+        if let Some(jar) = sibling_jar(&path.join("target"), artifact, &preferred, classifier.is_some()) {
             out.push(jar);
         }
     }
@@ -365,12 +365,16 @@ fn sibling_jars(
 }
 
 /// The jar of `artifact` in the build output folder of a sibling: the one the
-/// coordinates name, or the one the build named after the artifact.
-fn sibling_jar(target: &Path, artifact: &str, preferred: &str) -> Option<PathBuf> {
+/// coordinates name, or the one the build named after the artifact. The custom
+/// name is not used for a classified dependency: it names no classifier.
+fn sibling_jar(target: &Path, artifact: &str, preferred: &str, classified: bool) -> Option<PathBuf> {
     let mut jars: Vec<PathBuf> = std::fs::read_dir(target).ok()?.flatten().map(|e| e.path()).collect();
     jars.sort();
     if let Some(jar) = jars.iter().find(|p| p.file_name().and_then(|n| n.to_str()) == Some(preferred)) {
         return Some(jar.clone());
+    }
+    if classified {
+        return None;
     }
     // A build that names its jar differently: the name still carries the artifact.
     jars.iter()
@@ -645,6 +649,56 @@ mod tests {
         let paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
         assert!(paths.iter().any(|p| p.ends_with("sibling-1.0.jar")), "{paths:?}");
         assert!(!paths.iter().any(|p| p.ends_with("other-2.0.jar")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_classified_dependency_only_receives_a_jar_of_that_classifier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        file(&root.join("pom.xml"));
+        // The sibling holds both the jar of the classifier that was asked for
+        // and the main jar of the artifact under a name of its own.
+        file(&root.join("sibling/target/sibling-1.0-tests.jar"));
+        file(&root.join("sibling/target/sibling-custom.jar"));
+        let mut tests = dependency("sibling", "1.0");
+        tests.classifier = Some("tests".into());
+        let graph = BuildGraph {
+            maven: vec![module("app", "1.0", "app", vec![tests])],
+            gradle: Vec::new(),
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        let paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("sibling-1.0-tests.jar")), "{paths:?}");
+        // The main jar of the sibling is not the jar of the classifier.
+        assert!(!paths.iter().any(|p| p.ends_with("sibling-custom.jar")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_custom_named_sibling_jar_is_not_the_jar_of_a_classifier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        file(&root.join("pom.xml"));
+        // The sibling holds only a custom-named main jar: it is not the jar of
+        // the classifier that was asked for.
+        file(&root.join("sibling/target/sibling-custom.jar"));
+        let mut tests = dependency("sibling", "1.0");
+        tests.classifier = Some("tests".into());
+        let graph = BuildGraph {
+            maven: vec![module("app", "1.0", "app", vec![tests])],
+            gradle: Vec::new(),
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        assert!(artifacts.is_empty(), "{artifacts:?}");
     }
 
     #[test]
