@@ -12,6 +12,8 @@ use openidea_plugin::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+pub mod java_repository;
+
 /// How long a namespace without an XML file is not looked up again.
 const INDEX_TTL: Duration = Duration::from_secs(30);
 /// Lookups kept per project before the expired ones are dropped.

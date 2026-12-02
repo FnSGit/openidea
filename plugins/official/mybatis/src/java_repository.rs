@@ -1,0 +1,1178 @@
+//! The Java side of a MyBatis repository: the calls that name a statement.
+//!
+//! A repository rarely calls its mapper interface directly. It goes through a
+//! generic helper and spells the statement key as a string:
+//!
+//! ```java
+//! daoSupport.update(IspSignBusiInfo.class.getName().concat(".updateByPkNo"), info);
+//! ```
+//!
+//! This module reads such a file and reports which statement keys it calls,
+//! where they are written, and which type a call's receiver has — the pieces
+//! the navigator needs to jump from a Java call to the statement's XML.
+//!
+//! Only the helpers known to take a statement key are read (`DaoSupport` and
+//! `SqlSession` receivers). Anything dynamic — a key built from a value the
+//! file does not spell out — is left alone rather than guessed.
+
+use openidea_plugin::Range;
+use std::collections::BTreeMap;
+
+use super::Named;
+use super::Positions;
+
+/// A statement key (`namespace.id`) called from a Java method.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StatementRef {
+    /// The namespace part of the key (`com.acme.Mapper`).
+    pub namespace: String,
+    /// The statement id part of the key (`selectById`).
+    pub id: String,
+    /// Where the statement id is written in the Java source.
+    pub range: Range,
+}
+
+/// One method of a parsed class.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JavaMethod {
+    /// The method's name and where it is written.
+    pub name: Named,
+    /// The method body's braces.
+    pub body: Range,
+    /// The statements the method calls.
+    pub statements: Vec<StatementRef>,
+}
+
+/// A parsed Java class.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JavaClass {
+    /// The class's fully qualified name (`com.acme.OrderRepository`).
+    pub name: Option<String>,
+    /// The imported simple names and their fully qualified names; a wildcard
+    /// import is kept under `*` with the imported package.
+    pub imports: BTreeMap<String, String>,
+    /// The class's methods.
+    pub methods: Vec<JavaMethod>,
+}
+
+/// The receiver types whose calls name a statement.
+const DAO_RECEIVERS: [&str; 2] = ["DaoSupport", "SqlSession"];
+
+/// The receiver names that name a statement even without a known type.
+const DAO_RECEIVER_NAMES: [&str; 2] = ["daosupport", "sqlsession"];
+
+// --- tokens ---------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Ident,
+    Str,
+    Punct,
+}
+
+#[derive(Clone, Debug)]
+struct Tok {
+    kind: Kind,
+    /// The token's byte range in the source text.
+    start: usize,
+    end: usize,
+    /// The identifier, the decoded string value or the punctuation character.
+    text: String,
+    /// A string literal's raw inner text and its byte offset.
+    raw: Option<(String, usize)>,
+}
+
+impl Tok {
+    fn is(&self, ch: char) -> bool {
+        self.kind == Kind::Punct && self.text.len() == 1 && self.text.starts_with(ch)
+    }
+}
+
+/// The tokens of `text`: identifiers, string literals and single
+/// punctuation characters. Comments are dropped and the string literals keep
+/// their raw text, so a statement id can be pointed at inside a literal.
+fn lex(text: &str) -> Vec<Tok> {
+    let bytes = text.as_bytes();
+    let mut out: Vec<Tok> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            b'/' if matches!(bytes.get(i + 1), Some(b'/' | b'*')) => i = super::skip_comment(bytes, i),
+            b'"' | b'\'' => {
+                let end = super::skip_string(bytes, i);
+                let raw_start = i + 1;
+                let raw_end = end.saturating_sub(1).max(raw_start).min(text.len());
+                let raw = text.get(raw_start..raw_end).unwrap_or_default().to_owned();
+                out.push(Tok { kind: Kind::Str, start: i, end, text: decode(&raw), raw: Some((raw, raw_start)) });
+                i = end;
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.') {
+                    i += 1;
+                }
+            }
+            _ if c == b'_' || c == b'$' || c.is_ascii_alphabetic() => {
+                let start = i;
+                while i < bytes.len() && (bytes[i] == b'_' || bytes[i] == b'$' || bytes[i].is_ascii_alphanumeric()) {
+                    i += 1;
+                }
+                out.push(Tok { kind: Kind::Ident, start, end: i, text: text[start..i].to_owned(), raw: None });
+            }
+            _ => {
+                let ch = text[i..].chars().next().unwrap_or('\u{fffd}');
+                let len = ch.len_utf8();
+                out.push(Tok { kind: Kind::Punct, start: i, end: i + len, text: ch.to_string(), raw: None });
+                i += len;
+            }
+        }
+    }
+    out
+}
+
+/// The value of a Java string literal's raw text.
+fn decode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('0') => out.push('\0'),
+            Some('"') => out.push('"'),
+            Some('\'') => out.push('\''),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+// --- the file -------------------------------------------------------------
+
+/// What the file's own tokens say about it.
+struct FileScan {
+    package: Option<String>,
+    imports: BTreeMap<String, String>,
+    class_name: Option<String>,
+    /// The class body's braces, as token indices.
+    body: Option<(usize, usize)>,
+}
+
+/// The package, the imports and the first class of the file.
+fn scan(toks: &[Tok]) -> FileScan {
+    let mut out = FileScan { package: None, imports: BTreeMap::new(), class_name: None, body: None };
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < toks.len() {
+        let t = &toks[i];
+        if t.kind == Kind::Punct {
+            if t.is('{') {
+                depth += 1;
+            } else if t.is('}') {
+                depth = depth.saturating_sub(1);
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 0 && t.kind == Kind::Ident {
+            match t.text.as_str() {
+                "package" => {
+                    let (name, next) = dotted(toks, i + 1);
+                    if !name.is_empty() {
+                        out.package = Some(name);
+                    }
+                    i = next;
+                    continue;
+                }
+                "import" => {
+                    if let Some((name, fqn, next)) = import_of(toks, i + 1) {
+                        out.imports.insert(name, fqn);
+                        i = next;
+                        continue;
+                    }
+                }
+                "class" | "interface" | "enum" | "record" => {
+                    if let Some((name, open, close)) = class_of(toks, i) {
+                        out.class_name = Some(name);
+                        out.body = Some((open, close));
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The dotted name at `i` and the index after it.
+fn dotted(toks: &[Tok], i: usize) -> (String, usize) {
+    let mut parts: Vec<String> = Vec::new();
+    let mut j = i;
+    while j < toks.len() {
+        if toks[j].kind != Kind::Ident {
+            break;
+        }
+        parts.push(toks[j].text.clone());
+        j += 1;
+        if j + 1 < toks.len() && toks[j].is('.') && toks[j + 1].kind == Kind::Ident {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    (parts.join("."), j)
+}
+
+/// The import at `i`: its simple name (or `*`), its fully qualified name and
+/// the index after its semicolon. A static import names a member, not a type,
+/// and is left out.
+fn import_of(toks: &[Tok], i: usize) -> Option<(String, String, usize)> {
+    let first = toks.get(i)?;
+    if first.kind != Kind::Ident || first.text == "static" {
+        return None;
+    }
+    let (name, mut j) = dotted(toks, i);
+    if name.is_empty() {
+        return None;
+    }
+    let wildcard = j + 1 < toks.len() && toks[j].is('.') && toks[j + 1].is('*');
+    if wildcard {
+        j += 1;
+    }
+    while j < toks.len() && !toks[j].is(';') {
+        j += 1;
+    }
+    let next = (j + 1).min(toks.len());
+    if wildcard {
+        return Some(("*".to_owned(), name, next));
+    }
+    let simple = name.rsplit('.').next().unwrap_or(&name).to_owned();
+    Some((simple, name, next))
+}
+
+/// The class declared at the `class` keyword at `i`: its name and the token
+/// indices of its body's braces.
+fn class_of(toks: &[Tok], i: usize) -> Option<(String, usize, usize)> {
+    let name = toks.get(i + 1)?;
+    if name.kind != Kind::Ident || matches!(name.text.as_str(), "class" | "interface" | "enum" | "record") {
+        return None;
+    }
+    let mut j = i + 2;
+    let mut angle = 0i32;
+    while j < toks.len() {
+        let t = &toks[j];
+        if t.kind == Kind::Punct {
+            if t.is('<') {
+                angle += 1;
+            } else if t.is('>') {
+                angle -= 1;
+            } else if t.is(';') {
+                return None;
+            } else if t.is('{') && angle <= 0 {
+                let close = match_brace(toks, j)?;
+                return Some((name.text.clone(), j, close));
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+// --- members --------------------------------------------------------------
+
+/// One member of a class body: its header tokens and, for a method, its body.
+struct Member {
+    header: Vec<usize>,
+    body: Option<(usize, usize)>,
+}
+
+/// The members of the class body between the braces at `open` and `close`.
+fn members(toks: &[Tok], open: usize, close: usize) -> Vec<Member> {
+    let mut out: Vec<Member> = Vec::new();
+    let mut i = open + 1;
+    while i < close {
+        let mut header: Vec<usize> = Vec::new();
+        let mut body = None;
+        let mut paren = 0usize;
+        loop {
+            if i >= close {
+                break;
+            }
+            let t = &toks[i];
+            if t.is('@') {
+                i += 1;
+                if i < close && toks[i].kind == Kind::Ident {
+                    i += 1;
+                }
+                if i < close && toks[i].is('(') {
+                    i = match_paren(toks, i).map_or(close, |c| c + 1);
+                }
+                continue;
+            }
+            if t.kind == Kind::Punct {
+                if t.is('(') {
+                    paren += 1;
+                } else if t.is(')') {
+                    paren = paren.saturating_sub(1);
+                } else if t.is('{') && paren == 0 {
+                    if call_paren(toks, &header).is_some() {
+                        if let Some(c) = match_brace(toks, i) {
+                            body = Some((i, c));
+                            i = c + 1;
+                        }
+                    } else if let Some(c) = match_brace(toks, i) {
+                        i = c + 1;
+                        if i < close && toks[i].is(';') {
+                            i += 1;
+                        }
+                    }
+                    break;
+                } else if t.is(';') && paren == 0 {
+                    i += 1;
+                    break;
+                }
+            }
+            header.push(i);
+            i += 1;
+        }
+        if !header.is_empty() || body.is_some() {
+            out.push(Member { header, body });
+        }
+    }
+    out
+}
+
+/// The `(` of the method's parameter list in a member's header: the first
+/// parenthesis whose name is preceded by a type. A field initialized with a
+/// call (`= factory.get()`) has a parenthesis too, but its name follows a `.`.
+fn call_paren(toks: &[Tok], header: &[usize]) -> Option<usize> {
+    for (n, &i) in header.iter().enumerate() {
+        if !toks[i].is('(') || n < 2 {
+            continue;
+        }
+        let name = &toks[header[n - 1]];
+        let before = &toks[header[n - 2]];
+        if name.kind == Kind::Ident && (before.kind == Kind::Ident || before.is('>') || before.is(']')) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// A declared variable: its type, its name and — for a variable initialized
+/// with a string literal — that literal's value.
+#[derive(Clone)]
+struct Var {
+    ty: String,
+    name: String,
+    value: Option<String>,
+}
+
+/// The variables a member's header declares.
+fn declarators(toks: &[Tok], header: &[usize]) -> Vec<Var> {
+    let mut groups: Vec<Vec<usize>> = vec![vec![]];
+    let mut angle = 0i32;
+    for &i in header {
+        let t = &toks[i];
+        if t.kind == Kind::Punct {
+            if t.is('<') {
+                angle += 1;
+            } else if t.is('>') {
+                angle -= 1;
+            } else if t.is(',') && angle <= 0 {
+                groups.push(vec![]);
+                continue;
+            }
+        }
+        groups.last_mut().expect("a group is always open").push(i);
+    }
+    groups.iter().filter_map(|g| declarator(toks, g)).collect()
+}
+
+/// The variable a declaration group declares.
+fn declarator(toks: &[Tok], group: &[usize]) -> Option<Var> {
+    let group: Vec<usize> = group.iter().copied().filter(|&i| !is_modifier(&toks[i])).collect();
+    if group.is_empty() {
+        return None;
+    }
+    let mut angle = 0i32;
+    let mut assign = None;
+    for (n, &i) in group.iter().enumerate() {
+        let t = &toks[i];
+        if t.kind == Kind::Punct {
+            if t.is('<') {
+                angle += 1;
+            } else if t.is('>') {
+                angle -= 1;
+            } else if t.is('=') && angle <= 0 {
+                assign = Some(n);
+                break;
+            }
+        }
+    }
+    let decl = &group[..assign.unwrap_or(group.len())];
+    let name_at = decl.iter().rposition(|&i| toks[i].kind == Kind::Ident)?;
+    let name = toks[decl[name_at]].text.clone();
+    // The type is the part before the name; a generic type's arguments are
+    // skipped, and a qualified type keeps its last name (`a.b.C` is `C`).
+    let base: Vec<usize> = decl[..name_at].iter().copied().take_while(|&i| !toks[i].is('<')).collect();
+    let ty =
+        base.iter().rev().find_map(|&i| if toks[i].kind == Kind::Ident { Some(toks[i].text.clone()) } else { None })?;
+    // A keyword is never a type: a nested class (`class Inner`) is not a
+    // variable.
+    if is_keyword(&ty) {
+        return None;
+    }
+    let value = assign.and_then(|n| {
+        let v = group.get(n + 1)?;
+        if toks[*v].kind == Kind::Str { Some(toks[*v].text.clone()) } else { None }
+    });
+    Some(Var { ty, name, value })
+}
+
+/// The variables declared inside a method body.
+fn locals(toks: &[Tok], lo: usize, hi: usize) -> Vec<Var> {
+    let mut out: Vec<Var> = Vec::new();
+    let mut i = lo;
+    let mut at_start = true;
+    while i < hi {
+        let t = &toks[i];
+        if t.kind == Kind::Punct && (t.is(';') || t.is('{') || t.is('}')) {
+            at_start = true;
+            i += 1;
+            continue;
+        }
+        if at_start && let Some((var, next)) = var_decl(toks, i, hi) {
+            out.push(var);
+            i = next + 1;
+            at_start = false;
+            continue;
+        }
+        at_start = false;
+        i += 1;
+    }
+    out
+}
+
+/// The variable declared at the start of a statement, and the index of the
+/// token after its name.
+fn var_decl(toks: &[Tok], i: usize, hi: usize) -> Option<(Var, usize)> {
+    let mut j = i;
+    if toks.get(j).is_some_and(|t| t.kind == Kind::Ident && t.text == "final") {
+        j += 1;
+    }
+    let first = toks.get(j)?;
+    if first.kind != Kind::Ident || is_keyword(&first.text) {
+        return None;
+    }
+    let mut ty = first.text.clone();
+    j += 1;
+    while j + 1 < hi && toks[j].is('.') && toks[j + 1].kind == Kind::Ident {
+        ty = toks[j + 1].text.clone();
+        j += 2;
+    }
+    if j < hi && toks[j].is('<') {
+        j = match_angle(toks, j, hi)? + 1;
+    }
+    while j + 1 < hi && toks[j].is('[') && toks[j + 1].is(']') {
+        j += 2;
+    }
+    let name = toks.get(j)?;
+    if name.kind != Kind::Ident {
+        return None;
+    }
+    let after = j + 1;
+    let next = toks.get(after)?;
+    if !(next.is('=') || next.is(';') || next.is(',')) {
+        return None;
+    }
+    let value =
+        if next.is('=') { toks.get(after + 1).filter(|t| t.kind == Kind::Str).map(|t| t.text.clone()) } else { None };
+    Some((Var { ty, name: name.text.clone(), value }, after))
+}
+
+fn is_modifier(t: &Tok) -> bool {
+    t.kind == Kind::Ident
+        && matches!(
+            t.text.as_str(),
+            "public"
+                | "private"
+                | "protected"
+                | "static"
+                | "final"
+                | "transient"
+                | "volatile"
+                | "abstract"
+                | "default"
+                | "native"
+                | "synchronized"
+                | "strictfp"
+        )
+}
+
+/// The Java keywords that never name a type.
+fn is_keyword(text: &str) -> bool {
+    matches!(
+        text,
+        "assert"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "continue"
+            | "default"
+            | "do"
+            | "else"
+            | "enum"
+            | "extends"
+            | "final"
+            | "finally"
+            | "for"
+            | "if"
+            | "implements"
+            | "import"
+            | "instanceof"
+            | "interface"
+            | "new"
+            | "package"
+            | "record"
+            | "return"
+            | "sealed"
+            | "super"
+            | "switch"
+            | "synchronized"
+            | "this"
+            | "throw"
+            | "throws"
+            | "try"
+            | "var"
+            | "while"
+            | "yield"
+    )
+}
+
+// --- statement keys -------------------------------------------------------
+
+/// The variables in scope for a method: their types and the string literals
+/// they are initialized with.
+#[derive(Default)]
+struct Scope {
+    types: BTreeMap<String, String>,
+    consts: BTreeMap<String, String>,
+}
+
+impl Scope {
+    fn of(vars: impl Iterator<Item = Var>) -> Scope {
+        let mut scope = Scope::default();
+        for var in vars {
+            scope.types.insert(var.name.clone(), var.ty);
+            if let Some(value) = var.value {
+                scope.consts.insert(var.name, value);
+            }
+        }
+        scope
+    }
+}
+
+/// What a piece of a statement key is made of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegKind {
+    /// A string literal in the source.
+    Literal,
+    /// A class name (`Entity.class.getName()`), which knows no id of its own.
+    Class,
+    /// A variable holding a string literal.
+    Const,
+}
+
+#[derive(Clone)]
+struct Seg {
+    text: String,
+    kind: SegKind,
+    /// A literal's raw text and its byte offset.
+    raw: Option<(String, usize)>,
+}
+
+/// The statement key the argument at `lo..hi` spells out, and where its id is
+/// written.
+fn statement_of(segs: &[Seg], toks: &[Tok], lo: usize, hi: usize, positions: &mut Positions) -> Option<StatementRef> {
+    let value: String = segs.iter().map(|s| s.text.as_str()).collect();
+    let dot = value.rfind('.')?;
+    let namespace = value[..dot].to_owned();
+    let id = value[dot + 1..].to_owned();
+    if namespace.is_empty() || id.is_empty() {
+        return None;
+    }
+    // The id is written in the segment the key's last dot ends in.
+    let mut offset = 0usize;
+    let mut found = None;
+    for seg in segs {
+        let end = offset + seg.text.len();
+        if dot + 1 >= offset && dot + 1 < end {
+            found = Some((seg, dot + 1 - offset));
+            break;
+        }
+        offset = end;
+    }
+    let (seg, local) = found?;
+    if seg.kind == SegKind::Class {
+        // A class name on its own is a namespace, not a statement id.
+        return None;
+    }
+    let range = match &seg.raw {
+        Some((raw, start)) => {
+            // The id sits at the end of the literal; a literal that repeats
+            // the id earlier is still pointed at by its offset.
+            let at =
+                if raw.get(local..).is_some_and(|tail| tail.starts_with(&id)) { Some(local) } else { raw.find(&id) };
+            match at {
+                Some(at) => positions.range(start + at, start + at + id.len()),
+                None => positions.range(*start, *start + raw.len()),
+            }
+        }
+        None => positions.range(toks[lo].start, toks[hi - 1].end),
+    };
+    Some(StatementRef { namespace, id, range })
+}
+
+/// The pieces of the statement key the argument at `lo..hi` spells out. A
+/// piece the file does not spell out leaves the whole key unknown.
+fn eval_expr(
+    toks: &[Tok],
+    lo: usize,
+    hi: usize,
+    scope: &Scope,
+    imports: &BTreeMap<String, String>,
+    package: Option<&str>,
+) -> Option<Vec<Seg>> {
+    if lo >= hi {
+        return None;
+    }
+    // `a + b`
+    if let Some(pos) = top_level(toks, lo, hi, '+') {
+        let mut segs = eval_expr(toks, lo, pos, scope, imports, package)?;
+        segs.extend(eval_expr(toks, pos + 1, hi, scope, imports, package)?);
+        return Some(segs);
+    }
+    // `a.concat(b)`
+    if let Some(p) = last_paren(toks, lo, hi)
+        && p >= lo + 3
+        && toks[p - 1].kind == Kind::Ident
+        && toks[p - 1].text == "concat"
+        && toks[p - 2].is('.')
+    {
+        let mut segs = eval_expr(toks, lo, p - 2, scope, imports, package)?;
+        let close = match_paren(toks, p);
+        let inner_end = close.filter(|c| *c < hi).unwrap_or(hi);
+        segs.extend(eval_expr(toks, p + 1, inner_end, scope, imports, package)?);
+        return Some(segs);
+    }
+    if hi - lo == 1 {
+        let t = &toks[lo];
+        if t.kind == Kind::Str {
+            return Some(vec![Seg { text: t.text.clone(), kind: SegKind::Literal, raw: t.raw.clone() }]);
+        }
+        if t.kind == Kind::Ident
+            && let Some(value) = scope.consts.get(&t.text)
+        {
+            return Some(vec![Seg { text: value.clone(), kind: SegKind::Const, raw: None }]);
+        }
+        return None;
+    }
+    // `Entity.class.getName()`
+    if hi - lo == 7 {
+        let t = &toks[lo];
+        if t.kind == Kind::Ident
+            && toks[lo + 1].is('.')
+            && toks[lo + 2].kind == Kind::Ident
+            && toks[lo + 2].text == "class"
+            && toks[lo + 3].is('.')
+            && toks[lo + 4].kind == Kind::Ident
+            && toks[lo + 4].text == "getName"
+            && toks[lo + 5].is('(')
+            && toks[lo + 6].is(')')
+        {
+            let fqn = resolve_class(&t.text, imports, package)?;
+            return Some(vec![Seg { text: fqn, kind: SegKind::Class, raw: None }]);
+        }
+    }
+    None
+}
+
+/// The fully qualified name of the class named `name`.
+fn resolve_class(name: &str, imports: &BTreeMap<String, String>, package: Option<&str>) -> Option<String> {
+    if let Some(fqn) = imports.get(name) {
+        return Some(fqn.clone());
+    }
+    if let Some(pkg) = imports.get("*") {
+        return Some(format!("{pkg}.{name}"));
+    }
+    package.map(|p| format!("{p}.{name}"))
+}
+
+/// The index of the `+` at the top level of `lo..hi`.
+fn top_level(toks: &[Tok], lo: usize, hi: usize, ch: char) -> Option<usize> {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate().take(hi).skip(lo) {
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        if t.is('(') || t.is('[') {
+            depth += 1;
+        } else if t.is(')') || t.is(']') {
+            depth -= 1;
+        } else if t.is(ch) && depth == 0 {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// The index of the last `(` at the top level of `lo..hi`.
+fn last_paren(toks: &[Tok], lo: usize, hi: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut found = None;
+    for (i, t) in toks.iter().enumerate().take(hi).skip(lo) {
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        if t.is('(') {
+            if depth == 0 {
+                found = Some(i);
+            }
+            depth += 1;
+        } else if t.is(')') {
+            depth -= 1;
+        }
+    }
+    found
+}
+
+/// The index of the `)` closing the `(` at `i`.
+fn match_paren(toks: &[Tok], i: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (j, t) in toks.iter().enumerate().skip(i) {
+        if t.is('(') {
+            depth += 1;
+        } else if t.is(')') {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+/// The index of the `}` closing the `{` at `i`.
+fn match_brace(toks: &[Tok], i: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (j, t) in toks.iter().enumerate().skip(i) {
+        if t.is('{') {
+            depth += 1;
+        } else if t.is('}') {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+/// The index of the `>` closing the `<` at `i`.
+fn match_angle(toks: &[Tok], i: usize, hi: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    for (j, t) in toks.iter().enumerate().take(hi).skip(i) {
+        if t.is('<') {
+            depth += 1;
+        } else if t.is('>') {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+    }
+    None
+}
+
+// --- the class ------------------------------------------------------------
+
+/// The class, its methods and the statements they call.
+pub fn parse_class(text: &str) -> JavaClass {
+    let toks = lex(text);
+    let scan = scan(&toks);
+    let name = scan.class_name.clone().map(|simple| match &scan.package {
+        Some(pkg) => format!("{pkg}.{simple}"),
+        None => simple,
+    });
+    let mut methods: Vec<JavaMethod> = Vec::new();
+    if let Some((open, close)) = scan.body {
+        let mut positions = Positions::new(text);
+        let members = members(&toks, open, close);
+        let fields: Vec<Var> = members
+            .iter()
+            .filter(|m| call_paren(&toks, &m.header).is_none())
+            .flat_map(|m| declarators(&toks, &m.header))
+            .collect();
+        for member in &members {
+            let Some(paren) = call_paren(&toks, &member.header) else { continue };
+            let Some((body_open, body_close)) = member.body else { continue };
+            let name_at = member.header.iter().position(|&i| i == paren).unwrap_or(0);
+            if name_at == 0 {
+                continue;
+            }
+            let name_tok = &toks[member.header[name_at - 1]];
+            // A constructor is not a method of its own.
+            if scan.class_name.as_deref() == Some(name_tok.text.as_str()) {
+                continue;
+            }
+            let locals = locals(&toks, body_open + 1, body_close);
+            let scope = Scope::of(fields.iter().cloned().chain(locals.iter().cloned()));
+            let statements = statements_in(
+                &toks,
+                body_open + 1,
+                body_close,
+                &scope,
+                &scan.imports,
+                scan.package.as_deref(),
+                &mut positions,
+            );
+            let name = Named { name: name_tok.text.clone(), range: positions.range(name_tok.start, name_tok.end) };
+            let body = positions.range(toks[body_open].start, toks[body_close].end);
+            methods.push(JavaMethod { name, body, statements });
+        }
+    }
+    JavaClass { name, imports: scan.imports, methods }
+}
+
+/// The type of the variable `receiver` is declared with, if the file declares
+/// one: a field of the class or a local variable of one of its methods.
+pub fn resolve_receiver_type(text: &str, receiver: &str) -> Option<String> {
+    let toks = lex(text);
+    let scan = scan(&toks);
+    let (open, close) = scan.body?;
+    let members = members(&toks, open, close);
+    let mut types: BTreeMap<String, String> = BTreeMap::new();
+    for member in &members {
+        if call_paren(&toks, &member.header).is_some() {
+            continue;
+        }
+        for var in declarators(&toks, &member.header) {
+            types.insert(var.name, var.ty);
+        }
+    }
+    for member in &members {
+        let Some((body_open, body_close)) = member.body else { continue };
+        for var in locals(&toks, body_open + 1, body_close) {
+            types.insert(var.name, var.ty);
+        }
+    }
+    types.get(receiver).cloned()
+}
+
+/// The statements the method named `method_name` calls.
+pub fn statement_refs(text: &str, method_name: &str) -> Vec<StatementRef> {
+    parse_class(text).methods.into_iter().filter(|m| m.name.name == method_name).flat_map(|m| m.statements).collect()
+}
+
+/// The statements the calls inside `lo..hi` name.
+fn statements_in(
+    toks: &[Tok],
+    lo: usize,
+    hi: usize,
+    scope: &Scope,
+    imports: &BTreeMap<String, String>,
+    package: Option<&str>,
+    positions: &mut Positions,
+) -> Vec<StatementRef> {
+    let mut out: Vec<StatementRef> = Vec::new();
+    let mut i = lo;
+    while i + 3 < hi {
+        if toks[i].kind != Kind::Ident
+            || !toks[i + 1].is('.')
+            || toks[i + 2].kind != Kind::Ident
+            || !toks[i + 3].is('(')
+        {
+            i += 1;
+            continue;
+        }
+        let receiver = toks[i].text.clone();
+        let Some(close) = match_paren(toks, i + 3) else {
+            i += 1;
+            continue;
+        };
+        if close >= hi {
+            i += 1;
+            continue;
+        }
+        if is_dao_receiver(&receiver, scope) {
+            let arg_lo = i + 4;
+            let mut arg_hi = close;
+            let mut depth = 0i32;
+            for (j, t) in toks.iter().enumerate().take(close).skip(arg_lo) {
+                if t.kind != Kind::Punct {
+                    continue;
+                }
+                if t.is('(') || t.is('[') {
+                    depth += 1;
+                } else if t.is(')') || t.is(']') {
+                    depth -= 1;
+                } else if t.is(',') && depth == 0 {
+                    arg_hi = j;
+                    break;
+                }
+            }
+            if arg_hi > arg_lo
+                && let Some(segs) = eval_expr(toks, arg_lo, arg_hi, scope, imports, package)
+                && let Some(statement) = statement_of(&segs, toks, arg_lo, arg_hi, positions)
+            {
+                out.push(statement);
+            }
+        }
+        i = close + 1;
+    }
+    out
+}
+
+/// Whether a call on `receiver` names a statement: the receiver is declared
+/// with a known helper type, or is named like one.
+fn is_dao_receiver(receiver: &str, scope: &Scope) -> bool {
+    if scope.types.get(receiver).is_some_and(|ty| DAO_RECEIVERS.contains(&ty.as_str())) {
+        return true;
+    }
+    let lower = receiver.to_ascii_lowercase();
+    DAO_RECEIVER_NAMES.contains(&lower.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_class, resolve_receiver_type, statement_refs};
+
+    const REPOSITORY: &str = r#"package com.dcits.cisp.repository;
+
+import com.dcits.cisp.entity.IspSignBusiInfo;
+
+public class IspSignBusiInfoRepository {
+    private DaoSupport daoSupport;
+
+    public void updateAfairByPkNo(IspSignBusiInfo info) {
+        daoSupport.update(IspSignBusiInfo.class.getName().concat(".updateByPkNo"), info);
+    }
+}
+"#;
+
+    #[test]
+    fn parses_dao_support_class_get_name_statement() {
+        let refs = statement_refs(REPOSITORY, "updateAfairByPkNo");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.dcits.cisp.entity.IspSignBusiInfo");
+        assert_eq!(refs[0].id, "updateByPkNo");
+    }
+
+    #[test]
+    fn takes_the_class_name_from_the_import() {
+        let source = r#"package com.acme.repository;
+
+import com.other.entity.OtherEntity;
+
+public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        daoSupport.update(OtherEntity.class.getName().concat(".insertOrder"), order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.other.entity.OtherEntity");
+        assert_eq!(refs[0].id, "insertOrder");
+    }
+
+    #[test]
+    fn falls_back_to_the_file_package_without_an_import() {
+        let source = r#"package com.acme.entity;
+
+public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        daoSupport.update(OrderEntity.class.getName().concat(".insertOrder"), order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.entity.OrderEntity");
+    }
+
+    #[test]
+    fn reads_a_call_through_this() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        this.daoSupport.update("com.acme.Mapper.insertOrder", order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "insertOrder");
+    }
+
+    #[test]
+    fn parses_full_literal_statement() {
+        let source = r#"public class OrderRepository {
+    private SqlSession sqlSession;
+
+    public void findById() {
+        sqlSession.selectOne("com.acme.Mapper.selectById", param);
+    }
+}
+"#;
+        let refs = statement_refs(source, "findById");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "selectById");
+    }
+
+    #[test]
+    fn parses_concatenated_literal_statement() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        daoSupport.update("com.acme.Mapper." + "insertOrder", order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "insertOrder");
+    }
+
+    #[test]
+    fn resolves_a_wildcard_import() {
+        let source = r#"package com.acme.repository;
+
+import com.acme.entity.*;
+
+public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        daoSupport.update(OrderEntity.class.getName().concat(".insertOrder"), order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.entity.OrderEntity");
+    }
+
+    #[test]
+    fn reads_a_repository_with_comments_and_annotations() {
+        let source = r#"package com.acme.repository;
+
+import com.acme.entity.OrderEntity;
+
+/** The order repository. */
+@Repository
+public class OrderRepository {
+    // The helper that runs the statements.
+    private DaoSupport daoSupport;
+
+    /** Saves the order. */
+    @Override
+    @Transactional
+    public void save(OrderEntity order) {
+        // The statement lives in OrderMapper.xml.
+        daoSupport.update(OrderEntity.class.getName().concat(".insertOrder"), order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.entity.OrderEntity");
+        assert_eq!(refs[0].id, "insertOrder");
+    }
+
+    #[test]
+    fn ignores_unknown_dynamic_statement() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save(String statementId) {
+        daoSupport.update(statementId, order);
+        daoSupport.update(buildKey(), order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn ignores_receivers_that_are_not_dao_helpers() {
+        let source = r#"public class OrderRepository {
+    private Helper helper;
+
+    public void save() {
+        helper.update("com.acme.Mapper.insertOrder", order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn resolves_receiver_type_from_field_and_local_declarations() {
+        assert_eq!(resolve_receiver_type(REPOSITORY, "daoSupport").as_deref(), Some("DaoSupport"));
+        let source = r#"public class OrderRepository {
+    public void save() {
+        SqlSession sqlSession = openSession();
+        sqlSession.selectOne("com.acme.Mapper.selectById");
+    }
+}
+"#;
+        assert_eq!(resolve_receiver_type(source, "sqlSession").as_deref(), Some("SqlSession"));
+    }
+
+    #[test]
+    fn reads_class_name_and_imports() {
+        let class = parse_class(REPOSITORY);
+        assert_eq!(class.name.as_deref(), Some("com.dcits.cisp.repository.IspSignBusiInfoRepository"));
+        assert_eq!(
+            class.imports.get("IspSignBusiInfo").map(String::as_str),
+            Some("com.dcits.cisp.entity.IspSignBusiInfo")
+        );
+        assert_eq!(class.methods.len(), 1);
+        assert_eq!(class.methods[0].name.name, "updateAfairByPkNo");
+    }
+
+    #[test]
+    fn statement_range_covers_the_statement_id() {
+        let refs = statement_refs(REPOSITORY, "updateAfairByPkNo");
+        let range = refs[0].range;
+        let start = openidea_plugin::text::offset(REPOSITORY, range.start).unwrap();
+        let end = openidea_plugin::text::offset(REPOSITORY, range.end).unwrap();
+        assert_eq!(&REPOSITORY[start..end], "updateByPkNo");
+    }
+}
