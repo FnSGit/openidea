@@ -16,6 +16,7 @@ use openidea_plugin::{
     Context, Error, Event, EventKind, Invocation, Location, LogLevel, Plugin, Position, Project, Range, TextQuery,
     host, register_plugin,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
@@ -1233,36 +1234,43 @@ impl Navigator {
         }
     }
 
-    /// Indexes the classpath of `project` in a task of its own.
+    /// Runs one step of the scan of the classpath of `project`.
     ///
-    /// The scan is incremental: only the jars that are new or whose
-    /// fingerprint changed are read. A project that is being indexed is left
-    /// alone, and the providers never wait for the scan: they only read the
-    /// index it fills. `ctx` is the window the event came from: the index
-    /// belongs to the project, not to the window.
+    /// A step reads a few jars and returns: the event that started it
+    /// returns promptly, and the next event continues the scan where this
+    /// one stopped. The project stays marked as indexing until the scan is
+    /// done, and the providers never wait for it: they only read the index
+    /// it fills. `ctx` is the window the event came from: the index belongs
+    /// to the project, not to the window.
     fn ensure_project_index(&mut self, project: &Project, _ctx: &Invocation) {
         let Ok(root) = project.root() else { return };
-        if !self.indexing.insert(root.clone()) {
-            // The project is being indexed: the running task does it.
-            return;
-        }
         let task = host::begin_task(&format!("MyBatis: index {root}"), true);
-        let result = self.index.ensure(project, &task, false);
-        self.indexing.remove(&root);
-        match result {
-            Ok(()) => {}
-            Err(Error::Cancelled) => {}
-            Err(error) => host::log(LogLevel::Warn, &format!("the classpath of {root} is not indexed: {error}")),
+        match self.index.ensure_step(project, &task, false) {
+            Ok(true) => {
+                // The scan is done: the project is indexed.
+                self.indexing.remove(&root);
+            }
+            Ok(false) => {
+                // The scan continues with the next event.
+                self.indexing.insert(root);
+            }
+            Err(Error::Cancelled) => {
+                self.indexing.remove(&root);
+            }
+            Err(error) => {
+                self.indexing.remove(&root);
+                host::log(LogLevel::Warn, &format!("the classpath of {root} is not indexed: {error}"));
+            }
         }
     }
 
     /// Checks the projects whose index was built: the schedule refreshes
     /// them, and only them.
     ///
-    /// The projects of this instance and the ones a previous session left in
-    /// the storage are checked; the projects that were never used are not.
-    /// The projects the events of this batch named are left alone: they
-    /// were just indexed.
+    /// The projects in memory and the ones a previous session left in the
+    /// storage are checked; the projects that were never used are not. The
+    /// projects the events of this batch named are left alone: they were
+    /// just indexed.
     fn refresh_loaded_projects(&mut self, fresh: &BTreeSet<String>, ctx: &Invocation) {
         let Ok(projects) = host::projects() else { return };
         let mut roots: BTreeSet<String> = self.index.loaded().into_iter().collect();
@@ -1435,6 +1443,18 @@ fn is_mapper_file(path: &str) -> bool {
     path.ends_with(".java") || path.ends_with(".xml")
 }
 
+/// The file of a caret event that came to rest: a caret that is still
+/// moving says nothing about the file.
+///
+/// The event is JSON: `{path, line, col, settled}`.
+fn settled_path(data: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(data).ok()?;
+    if !value.get("settled").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    value.get("path").and_then(serde_json::Value::as_str).map(str::to_owned)
+}
+
 impl Plugin for Navigator {
     /// Listens to the Java and XML files of every project, and to the
     /// schedule: the classpath index is built for the project a file
@@ -1449,34 +1469,45 @@ impl Plugin for Navigator {
                 host::log(LogLevel::Warn, &format!("the {kind} events are not delivered: {error}"));
             }
         }
-        if let Err(error) = host::subscribe(EventKind::Scheduled) {
-            host::log(LogLevel::Warn, &format!("the schedule is not delivered: {error}"));
+        for kind in [EventKind::CaretMoved, EventKind::Scheduled] {
+            if let Err(error) = host::subscribe(kind) {
+                host::log(LogLevel::Warn, &format!("the {kind:?} events are not delivered: {error}"));
+            }
         }
         Ok(())
     }
 
-    /// Indexes the classpath of the project the events belong to.
+    /// Runs a step of the scan of the classpath of the project the events
+    /// belong to.
     ///
-    /// A file names its project, and only that project is indexed: the
-    /// other open projects are not touched. The schedule checks the
-    /// projects that are loaded, not every open one.
+    /// A file names its project, and only that project is scanned: the
+    /// other open projects are not touched. The scan continues with the
+    /// next event; it never starts again. The schedule checks the projects
+    /// that are loaded, not every open one.
     fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
         // The projects the events name, once each.
         let mut wanted: BTreeMap<String, Project> = BTreeMap::new();
         let mut scheduled = false;
         for event in events {
-            match event {
-                Event::FileOpened(path) | Event::FileSaved(path) => {
-                    if !is_mapper_file(path) {
-                        continue;
-                    }
-                    let Some(project) = host::project_of(path) else { continue };
-                    let Ok(root) = project.root() else { continue };
-                    wanted.entry(root).or_insert(project);
+            let path: Cow<'_, str> = match event {
+                Event::FileOpened(path) | Event::FileSaved(path) => Cow::Borrowed(path.as_str()),
+                // The caret that came to rest: the file is in use.
+                Event::Other { kind, data } if kind == "caret-moved" => match settled_path(data) {
+                    Some(path) => Cow::Owned(path),
+                    None => continue,
+                },
+                Event::Scheduled => {
+                    scheduled = true;
+                    continue;
                 }
-                Event::Scheduled => scheduled = true,
-                _ => {}
+                _ => continue,
+            };
+            if !is_mapper_file(&path) {
+                continue;
             }
+            let Some(project) = host::project_of(&path) else { continue };
+            let Ok(root) = project.root() else { continue };
+            wanted.entry(root).or_insert(project);
         }
         for project in wanted.values() {
             self.ensure_project_index(project, ctx);
@@ -2535,6 +2566,24 @@ mod tests {
         host
     }
 
+    /// Nine jars, each with its own mapper: the scan takes more than one
+    /// step.
+    fn nine_jars(host: &MockHost) {
+        let artifacts: Vec<BuildArtifact> =
+            (0..9).map(|i| BuildArtifact { path: format!("/m2/a{i}.jar"), stamp: "1:100".into() }).collect();
+        let entries: Vec<ArtifactEntry> = (0..9)
+            .map(|i| ArtifactEntry {
+                artifact_path: format!("/m2/a{i}.jar"),
+                entry_path: format!("mapper/M{i}.xml"),
+                text: Some(format!(
+                    "<mapper namespace=\"com.acme.M{i}\">\n  <select id=\"findById\">select {i}</select>\n</mapper>\n"
+                )),
+            })
+            .collect();
+        host.set_build_artifacts(artifacts);
+        host.set_build_artifact_entries(entries);
+    }
+
     /// The event of a file names its project: only that project is indexed.
     #[test]
     fn project_lazy_index_indexes_only_the_project_of_the_event() {
@@ -2552,9 +2601,9 @@ mod tests {
         assert!(n.index.find("/two", "com.acme.UserMapper", "findById").is_empty());
     }
 
-    /// The events of one project start one indexing task.
+    /// The events of one project start one step of its scan.
     #[test]
-    fn project_lazy_index_starts_one_task_for_the_events_of_a_project() {
+    fn project_lazy_index_starts_one_step_for_the_events_of_a_project() {
         let host = two_projects();
         let mut n = Navigator::default();
         n.handle_events(
@@ -2597,6 +2646,7 @@ mod tests {
         assert_eq!(subs["file-opened"], ["**/*.java", "**/*.xml"]);
         assert_eq!(subs["file-saved"], ["**/*.java", "**/*.xml"]);
         assert!(host.subscriptions().contains(&EventKind::Scheduled), "the schedule is subscribed");
+        assert!(host.subscriptions().contains(&EventKind::CaretMoved), "the caret is subscribed");
     }
 
     /// The providers read the index; they never build it.
@@ -2610,16 +2660,47 @@ mod tests {
         assert!(n.index.loaded().is_empty(), "a provider call does not load a project");
     }
 
-    /// A project that is being indexed is not indexed again.
+    /// The events continue the scan: it never starts again.
     #[test]
-    fn project_lazy_index_skips_a_project_that_is_being_indexed() {
+    fn project_lazy_index_continues_the_scan_with_the_next_event() {
+        let host = MockHost::install();
+        host.set_project_root(Some("/one"));
+        nine_jars(&host);
+        let mut n = Navigator::default();
+
+        // The events drive the scan to its end: a scan that started again
+        // with every event would never reach the last jar.
+        let mut events = 0;
+        while n.index.find("/one", "com.acme.M8", "findById").is_empty() {
+            n.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
+            events += 1;
+            assert!(events < 20, "the scan does not end");
+        }
+        // The project is marked as indexing until the scan is done.
+        assert!(!n.indexing.contains("/one"), "the scan is done");
+        // The index holds the mapper of every jar.
+        assert_eq!(n.index.find("/one", "com.acme.M0", "findById").len(), 1);
+    }
+
+    /// The caret that came to rest in a file of the project scans its
+    /// classpath; a caret that is still moving does not.
+    #[test]
+    fn project_lazy_index_follows_a_settled_caret() {
         let host = two_projects();
         let mut n = Navigator::default();
-        // The scan of the project runs already.
-        n.indexing.insert("/one".into());
-        n.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
-        assert!(host.tasks().is_empty(), "the running task does it");
-        assert!(n.index.loaded().is_empty(), "the project is not indexed twice");
+        let caret = |settled: bool| Event::Other {
+            kind: "caret-moved".into(),
+            data: format!(r#"{{"path":"/one/src/main/java/A.java","line":1,"col":0,"settled":{settled}}}"#),
+        };
+
+        // A caret that is still moving says nothing about the file.
+        n.handle_events(&[caret(false)], &host.invocation());
+        assert!(host.tasks().is_empty(), "a moving caret is not a signal");
+
+        // The caret that came to rest is.
+        n.handle_events(&[caret(true)], &host.invocation());
+        assert_eq!(host.tasks().len(), 1, "the settled caret starts the scan");
+        assert_eq!(n.index.loaded(), ["/one"]);
     }
 
     /// The schedule restores the projects a previous session loaded.

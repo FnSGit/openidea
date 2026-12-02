@@ -8,7 +8,7 @@ change-notes = "0.4.2 — the XML named like the mapper interface is found by it
 categories = ["frameworks"]
 engines.openidea = "^1.20"
 wasm = "dist/plugin.wasm"
-activation = ["on-event:file-opened", "on-event:file-saved", "on-schedule:300"]
+activation = ["on-event:file-opened", "on-event:file-saved", "on-event:caret-moved", "on-schedule:300"]
 
 [capabilities]
 required = ["project.read", "build.read", "storage", "events"]
