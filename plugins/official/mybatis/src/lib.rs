@@ -29,6 +29,9 @@ const MAX_OTHER_MAPPERS: usize = 32;
 const MAX_MAPPERS: u32 = 64;
 /// Files of one simple name that are read (the right package is picked).
 const MAX_TYPES: u32 = 16;
+/// Matches one statement search may return: the host counts occurrences,
+/// not files, so the limit is generous.
+const MAX_STATEMENT_MATCHES: u32 = 512;
 const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
 
 /// A named thing and where its name is.
@@ -870,18 +873,24 @@ impl Navigator {
             return paths.clone();
         }
         let mut paths: Vec<String> = Vec::new();
+        let mut complete = true;
         if let Ok(found) = project.search_text(&namespace_query(namespace), MAX_MAPPERS) {
+            // The search counts occurrences, not files: a search that was cut
+            // short may have missed a file holding the namespace.
+            complete = !found.limit_hit;
             for path in found.matches.iter().map(|m| m.location.path.as_str()) {
                 if !paths.iter().any(|p| p == path) {
                     paths.push(path.to_owned());
                 }
             }
         }
-        let index = self.xml_candidates.entry(root).or_default();
-        if index.len() >= MAX_INDEXED {
-            index.retain(|_, (at, _)| at.elapsed() < INDEX_TTL);
+        if complete {
+            let index = self.xml_candidates.entry(root).or_default();
+            if index.len() >= MAX_INDEXED {
+                index.retain(|_, (at, _)| at.elapsed() < INDEX_TTL);
+            }
+            index.insert(namespace.to_owned(), (Instant::now(), paths.clone()));
         }
-        index.insert(namespace.to_owned(), (Instant::now(), paths.clone()));
         paths
     }
 
@@ -994,7 +1003,11 @@ impl Navigator {
             ..Default::default()
         };
         let mut found: BTreeMap<String, RepoMethods> = missing.iter().map(|id| ((*id).clone(), Vec::new())).collect();
-        if let Ok(search) = project.search_text(&query, MAX_MAPPERS) {
+        // The search counts occurrences, not files: a search that was cut
+        // short may have missed the repository that names the statement.
+        let mut complete = true;
+        if let Ok(search) = project.search_text(&query, MAX_STATEMENT_MATCHES) {
+            complete = !search.limit_hit;
             let mut paths: Vec<&str> = Vec::new();
             for path in search.matches.iter().map(|m| m.location.path.as_str()) {
                 if !paths.contains(&path) {
@@ -1018,13 +1031,17 @@ impl Navigator {
                 }
             }
         }
-        let index = self.repo_methods.entry(root).or_default();
-        if index.len() >= MAX_INDEXED {
-            index.retain(|_, (at, _)| at.elapsed() < INDEX_TTL);
-        }
         for (id, hits) in &found {
-            index.insert(format!("{namespace}.{id}"), (Instant::now(), hits.clone()));
             out.insert(id.clone(), hits.clone());
+        }
+        if complete {
+            let index = self.repo_methods.entry(root).or_default();
+            if index.len() >= MAX_INDEXED {
+                index.retain(|_, (at, _)| at.elapsed() < INDEX_TTL);
+            }
+            for (id, hits) in &found {
+                index.insert(format!("{namespace}.{id}"), (Instant::now(), hits.clone()));
+            }
         }
         out
     }
@@ -2249,6 +2266,57 @@ mod tests {
         assert_eq!(to.len(), 1, "{to:?}");
         assert!(to[0].path.ends_with("OrderRepository.java"), "{:?}", to[0].path);
         assert_eq!(to[0].range.start, Position::new(5, column(ORDER_REPOSITORY, 5, "load")));
+    }
+
+    /// A search that was cut short is not kept: the next lookup asks again
+    /// instead of reusing an answer that missed the repository.
+    #[test]
+    fn an_incomplete_search_is_not_kept() {
+        let searches = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = searches.clone();
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserMapper.java", MAPPER_WITHOUT_METHOD);
+        host.add_file("src/main/java/com/acme/OrderRepository.java", ORDER_REPOSITORY);
+        host.add_file("src/main/resources/mapper/UserMapper.xml", MAPPER_XML);
+        host.add_file("pom.xml", "<project/>");
+        host.on_search(move |query, _| {
+            let mut matches = Vec::new();
+            if query.include.first().map(String::as_str) == Some("**/*.java") {
+                // The first search is cut short before the repository is
+                // reached; the second one finds it.
+                let first = count.get() == 0;
+                count.set(count.get() + 1);
+                if first {
+                    return Ok(TextSearch { matches, limit_hit: true });
+                }
+                matches.push(TextMatch {
+                    location: Location {
+                        path: "/project/src/main/java/com/acme/OrderRepository.java".into(),
+                        range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                    },
+                    line: String::new(),
+                });
+                return Ok(TextSearch { matches, limit_hit: false });
+            }
+            // The namespace search finds the mapper XML.
+            matches.push(TextMatch {
+                location: Location {
+                    path: "/project/src/main/resources/mapper/UserMapper.xml".into(),
+                    range: Range::new(Position::new(1, 0), Position::new(1, 0)),
+                },
+                line: String::new(),
+            });
+            Ok(TextSearch { matches, limit_hit: false })
+        });
+        let mut n = Navigator::default();
+        let xml = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", MAPPER_XML);
+        let at = Position::new(2, column(MAPPER_XML, 2, "findById"));
+        // The cut short search finds nothing.
+        assert!(n.definition(&xml, at).is_empty());
+        // The next lookup asks again and finds the repository.
+        let to = n.definition(&xml, at);
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert!(to[0].path.ends_with("OrderRepository.java"), "{:?}", to[0].path);
     }
 
     /// The same repository name in another package, naming another statement.
