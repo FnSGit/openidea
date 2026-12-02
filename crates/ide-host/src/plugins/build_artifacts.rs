@@ -15,9 +15,11 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// Most entries one call returns, whatever the caller asks for.
-const MAX_ENTRIES: usize = 1000;
+const MAX_ENTRIES: usize = 10_000;
 /// Most bytes of one entry read as text; bigger entries are listed without text.
-const MAX_TEXT_BYTES: u64 = 1 << 20;
+const MAX_TEXT_BYTES: u64 = 16 << 20;
+/// Most bytes of text one call returns, over all its entries.
+const MAX_TOTAL_TEXT_BYTES: u64 = 32 << 20;
 
 /// The binary jars the project at `root` resolved, as the IDE last resolved them:
 /// the dependencies of its Maven / Gradle model as they lie in the local
@@ -120,12 +122,13 @@ pub fn entries(
         .compile_matcher();
     let limit = limit.min(MAX_ENTRIES);
     let mut out: Vec<ArtifactEntry> = Vec::new();
+    let mut text_budget = MAX_TOTAL_TEXT_BYTES;
     for artifact in wanted(root, allowed, requested)? {
         let archive = Path::new(&artifact.path);
         let mut found: Vec<(String, u64)> = Vec::new();
         collect(archive, "", &matcher, limit - out.len(), &mut found)?;
         for (entry_path, size) in found {
-            let text = read_text(archive, &entry_path, size);
+            let text = read_text(archive, &entry_path, size, &mut text_budget);
             out.push(ArtifactEntry { artifact_path: artifact.path.clone(), entry_path, text });
         }
         if out.len() >= limit {
@@ -205,15 +208,17 @@ fn usable_entry(path: &str) -> bool {
     !path.is_empty() && !path.starts_with('/') && !path.split('/').any(|part| part == "..")
 }
 
-/// The text of an entry, when it is UTF-8 and small enough to hand out.
-fn read_text(archive: &Path, entry: &str, size: u64) -> Option<String> {
+/// The text of an entry, when it is UTF-8, small enough on its own, and still
+/// within the text budget of the call.
+fn read_text(archive: &Path, entry: &str, size: u64, budget: &mut u64) -> Option<String> {
     if size > MAX_TEXT_BYTES {
         return None;
     }
     let (bytes, _) = ide_vfs::read_archive_entry(archive, entry).ok()?;
-    if bytes.len() as u64 > MAX_TEXT_BYTES {
+    if bytes.len() as u64 > MAX_TEXT_BYTES || bytes.len() as u64 > *budget {
         return None;
     }
+    *budget -= bytes.len() as u64;
     String::from_utf8(bytes).ok()
 }
 
@@ -449,5 +454,62 @@ mod tests {
         assert!(
             entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 0).unwrap().is_empty()
         );
+    }
+
+    /// A jar whose entries are `count` XML files of `size` bytes each.
+    fn jar_of_xml(jar: &Path, count: usize, size: usize) {
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(jar).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        let body = vec![b'a'; size];
+        for i in 0..count {
+            zip.start_file(format!("e{i:05}.xml"), options).unwrap();
+            zip.write_all(&body).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn an_entry_beyond_the_text_limit_has_no_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jar = tmp.path().join("mapper.jar");
+        // One byte more than the 16 MiB one entry may carry.
+        jar_of_xml(&jar, 1, (16 << 20) + 1);
+        let allowed = vec![BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp: "1:2".into() }];
+
+        let found = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].text, None);
+    }
+
+    #[test]
+    fn the_text_of_a_call_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jar = tmp.path().join("mapper.jar");
+        // Three entries of 12 MiB: the first two fit in the 32 MiB of the call,
+        // the third does not.
+        jar_of_xml(&jar, 3, 12 << 20);
+        let allowed = vec![BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp: "1:2".into() }];
+
+        let found = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 10).unwrap();
+        assert_eq!(found.len(), 3);
+        assert!(found[0].text.is_some());
+        assert!(found[1].text.is_some());
+        assert_eq!(found[2].text, None);
+        let total: usize = found.iter().filter_map(|e| e.text.as_ref().map(|t| t.len())).sum();
+        assert!(total <= (32 << 20), "{total}");
+    }
+
+    #[test]
+    fn a_call_returns_at_most_ten_thousand_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jar = tmp.path().join("mapper.jar");
+        jar_of_xml(&jar, 10_001, 0);
+        let allowed = vec![BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp: "1:2".into() }];
+
+        let found = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 20_000).unwrap();
+        assert_eq!(found.len(), 10_000);
+        // A smaller limit of the caller still wins.
+        let fewer = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 5).unwrap();
+        assert_eq!(fewer.len(), 5);
     }
 }
