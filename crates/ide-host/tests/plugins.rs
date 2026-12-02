@@ -35,6 +35,8 @@ struct TestWorkspace {
     global_settings: Mutex<std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>>,
     /// What plugins sent the language server `mock`: (method, params, whether a notification).
     server_messages: Mutex<Vec<(String, Option<serde_json::Value>, bool)>>,
+    /// The jars the project resolved, as the fixture's build model says.
+    artifacts: Mutex<Vec<ide_plugin::BuildArtifact>>,
 }
 
 impl TestWorkspace {
@@ -54,6 +56,7 @@ impl TestWorkspace {
             settings: Mutex::default(),
             global_settings: Mutex::default(),
             server_messages: Mutex::default(),
+            artifacts: Mutex::default(),
         })
     }
 
@@ -237,7 +240,25 @@ impl PluginWorkspace for TestWorkspace {
             configuration: "runtimeClasspath".into(),
             dependencies: vec![snakeyaml],
         };
-        Ok(BuildGraph { maven: vec![app], gradle: vec![GradleModule { path: ":web".into(), reports: vec![report] }] })
+        Ok(BuildGraph {
+            maven: vec![app],
+            gradle: vec![GradleModule { path: ":web".into(), dir: "web".into(), reports: vec![report] }],
+        })
+    }
+    /// The jars the fixture project resolved.
+    fn build_artifacts(&self, _root: &Path) -> Result<Vec<ide_plugin::BuildArtifact>, HostError> {
+        Ok(self.artifacts.lock().clone())
+    }
+    /// The entries under the fixture's jars, read from the real archives.
+    fn build_artifact_entries(
+        &self,
+        root: &Path,
+        artifacts: &[String],
+        glob: &str,
+        limit: usize,
+    ) -> Result<Vec<ide_plugin::ArtifactEntry>, HostError> {
+        let allowed = self.artifacts.lock().clone();
+        ide_host::plugins::build_artifacts::entries(root, &allowed, artifacts, glob, limit)
     }
     fn project_windows(&self, root: &Path) -> Vec<String> {
         // `main` shows the fixture project; other open roots have no window left.
@@ -585,6 +606,51 @@ fn read_bytes_reads_the_project_file_exactly_and_stays_inside() {
     let err = f.run("misbehave", "read-bytes", Some("src")).unwrap_err();
     assert!(err.contains("not a file"), "{err}");
     assert_eq!(f.status("misbehave"), PluginStatus::Active);
+}
+
+/// A jar with a mapper XML and a class in it.
+fn mapper_jar(path: &Path) {
+    use std::io::Write;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("com/acme/UserMapper.xml", options).unwrap();
+    zip.write_all(b"<mapper/>").unwrap();
+    zip.start_file("com/acme/UserMapper.class", options).unwrap();
+    zip.write_all(&[0xca, 0xfe, 0xba, 0xbe]).unwrap();
+    zip.finish().unwrap();
+}
+
+/// The resolved jars of the project and the entries under them: the plugin
+/// reads the archives the build resolved, and nothing else.
+#[test]
+fn the_entries_of_a_resolved_jar_are_read() {
+    let f = fixture(Limits::default());
+    let jar = f.project.join("lib/mapper.jar");
+    mapper_jar(&jar);
+    let path = jar.to_string_lossy().into_owned();
+    f.workspace.artifacts.lock().push(ide_plugin::BuildArtifact { path: path.clone(), stamp: "1:2".into() });
+
+    let artifacts = f.workspace.build_artifacts(&f.project).unwrap();
+    assert_eq!(artifacts.len(), 1);
+    assert_eq!(artifacts[0].path, path);
+    assert!(!artifacts[0].stamp.is_empty());
+
+    let entries = f.workspace.build_artifact_entries(&f.project, std::slice::from_ref(&path), "**/*.xml", 10).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].artifact_path, path);
+    assert_eq!(entries[0].entry_path, "com/acme/UserMapper.xml");
+    assert_eq!(entries[0].text.as_deref(), Some("<mapper/>"));
+
+    // A binary entry has no text.
+    let classes =
+        f.workspace.build_artifact_entries(&f.project, std::slice::from_ref(&path), "**/*.class", 10).unwrap();
+    assert_eq!(classes.len(), 1);
+    assert_eq!(classes[0].text, None);
+
+    // A jar the project never resolved is refused.
+    let other = f.project.join("lib/other.jar").to_string_lossy().into_owned();
+    assert!(f.workspace.build_artifact_entries(&f.project, &[other], "**/*.xml", 10).is_err());
 }
 
 /// `fs.read` reaches the granted paths and nothing else, through the real
@@ -2871,6 +2937,7 @@ fn git_toolbox_does_not_fetch_untrusted_projects() {
         settings: Mutex::default(),
         global_settings: Mutex::default(),
         server_messages: Mutex::default(),
+        artifacts: Mutex::default(),
     });
     f.host.set_workspace(Some(untrusted));
     let err = f.run("openidea.git-toolbox", "fetch", None).unwrap_err();

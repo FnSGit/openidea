@@ -17,6 +17,7 @@
 
 mod api;
 mod auth;
+pub mod build_artifacts;
 mod build_graph;
 pub mod commands;
 pub mod commit;

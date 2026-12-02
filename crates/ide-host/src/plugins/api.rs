@@ -129,6 +129,22 @@ pub trait PluginWorkspace: Send + Sync {
     fn build_graph(&self, _root: &Path) -> Result<super::BuildGraph, HostError> {
         Ok(super::BuildGraph::default())
     }
+    /// The resolved binary dependency jars of the project at `root` and their
+    /// freshness fingerprints (API 1.20); never runs a build tool.
+    fn build_artifacts(&self, _root: &Path) -> Result<Vec<ide_plugin::BuildArtifact>, HostError> {
+        Ok(Vec::new())
+    }
+    /// The entries under the resolved artifacts `artifacts` whose entry path
+    /// matches `glob`, at most `limit` of them (API 1.20).
+    fn build_artifact_entries(
+        &self,
+        _root: &Path,
+        _artifacts: &[String],
+        _glob: &str,
+        _limit: usize,
+    ) -> Result<Vec<ide_plugin::ArtifactEntry>, HostError> {
+        Ok(Vec::new())
+    }
     /// Current index of the project rooted at `root`; never reads disk or calls LSP.
     fn symbols(
         &self,
@@ -2843,6 +2859,31 @@ impl HostApi for PluginApi {
         super::build_graph::dependency_nodes(&workspace.build_graph(root)?, module)
     }
 
+    fn build_artifacts(&self, root: &Path) -> Result<Vec<ide_plugin::BuildArtifact>, HostError> {
+        self.require_api("`build`", 20)?;
+        let workspace = self.shared.workspace().ok_or_else(|| HostError::NotFound("no project is open".into()))?;
+        // The jars are the ones the project resolved, as `vcs.read` does git.
+        if !workspace.trusted(root) {
+            return Err(HostError::Denied("project is not trusted".into()));
+        }
+        workspace.build_artifacts(root)
+    }
+
+    fn build_artifact_entries(
+        &self,
+        root: &Path,
+        artifacts: &[String],
+        glob: &str,
+        limit: usize,
+    ) -> Result<Vec<ide_plugin::ArtifactEntry>, HostError> {
+        self.require_api("`build`", 20)?;
+        let workspace = self.shared.workspace().ok_or_else(|| HostError::NotFound("no project is open".into()))?;
+        if !workspace.trusted(root) {
+            return Err(HostError::Denied("project is not trusted".into()));
+        }
+        workspace.build_artifact_entries(root, artifacts, glob, limit)
+    }
+
     fn find_files(&self, root: &Path, glob: &str, limit: usize) -> Result<Vec<String>, HostError> {
         let matcher = globset::GlobBuilder::new(glob)
             .literal_separator(true)
@@ -4126,6 +4167,26 @@ impl PluginWorkspace for HostWorkspace {
         let project = HostWorkspace::project_covering(self, root)
             .ok_or_else(|| HostError::NotFound("the project is no longer open".into()))?;
         crate::ops::build::analyzed_dependencies(&project, &host.config_dir, root).map_err(failed)
+    }
+
+    fn build_artifacts(&self, root: &Path) -> Result<Vec<ide_plugin::BuildArtifact>, HostError> {
+        let host = self.0.upgrade().ok_or(HostError::Cancelled)?;
+        let project = HostWorkspace::project_covering(self, root)
+            .ok_or_else(|| HostError::NotFound("the project is no longer open".into()))?;
+        let settings = project.settings.effective();
+        let graph = crate::ops::build::analyzed_dependencies(&project, &host.config_dir, root).map_err(failed)?;
+        super::build_artifacts::resolve(root, &graph, &settings)
+    }
+
+    fn build_artifact_entries(
+        &self,
+        root: &Path,
+        artifacts: &[String],
+        glob: &str,
+        limit: usize,
+    ) -> Result<Vec<ide_plugin::ArtifactEntry>, HostError> {
+        let allowed = self.build_artifacts(root)?;
+        super::build_artifacts::entries(root, &allowed, artifacts, glob, limit)
     }
 
     fn trusted(&self, root: &Path) -> bool {

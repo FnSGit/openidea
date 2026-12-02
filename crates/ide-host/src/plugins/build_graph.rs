@@ -20,6 +20,8 @@ pub struct BuildGraph {
 pub struct GradleModule {
     /// Gradle path (`:`, `:app`).
     pub path: String,
+    /// Project-relative directory of the project.
+    pub dir: String,
     /// One per configuration read.
     pub reports: Vec<GradleReport>,
 }
@@ -244,8 +246,8 @@ mod tests {
         BuildGraph {
             maven: vec![app],
             gradle: vec![
-                GradleModule { path: ":web".into(), reports: vec![report] },
-                GradleModule { path: ":".into(), reports: Vec::new() },
+                GradleModule { path: ":web".into(), dir: "web".into(), reports: vec![report] },
+                GradleModule { path: ":".into(), dir: String::new(), reports: Vec::new() },
             ],
         }
     }

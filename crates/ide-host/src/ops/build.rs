@@ -661,6 +661,7 @@ pub(crate) fn analyzed_dependencies(
             for p in build.projects.iter().filter(|p| !p.build.as_deref().is_some_and(|b| b.ends_with(":buildSrc"))) {
                 graph.gradle.push(crate::plugins::GradleModule {
                     path: p.path.clone(),
+                    dir: p.dir.clone(),
                     reports: reports.iter().filter(|r| r.project == p.path).cloned().collect(),
                 });
             }

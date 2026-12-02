@@ -714,7 +714,7 @@ pub fn dependency_groups(root: &Path, s: &Settings, deps: &[BuildDependency]) ->
 
 /// `$GRADLE_USER_HOME`, else `~/.gradle`: what Gradle uses when Settings › Gradle ›
 /// user home is empty.
-fn gradle_user_home() -> Option<PathBuf> {
+pub fn gradle_user_home() -> Option<PathBuf> {
     std::env::var_os("GRADLE_USER_HOME").map(PathBuf::from).or_else(|| Some(crate::home_dir()?.join(".gradle")))
 }
 
@@ -776,9 +776,87 @@ pub fn published_version_catalog(root: &Path, s: &Settings, coordinates: &str) -
 
 /// No path separators, interpolations or `..` segments (coordinates become paths).
 fn valid_coordinate(d: &BuildDependency) -> bool {
-    [&d.group, &d.artifact, &d.version]
-        .iter()
-        .all(|p| !p.is_empty() && !p.contains(['/', '\\', '$']) && !p.split('.').any(str::is_empty))
+    valid_parts(&[&d.group, &d.artifact, &d.version])
+}
+
+/// No path separators, interpolations or empty parts (coordinates become paths).
+fn valid_parts(parts: &[&str]) -> bool {
+    parts.iter().all(|p| !p.is_empty() && !p.contains(['/', '\\', '$', ':']) && !p.split('.').any(str::is_empty))
+}
+
+/// `<artifact>-<version>[-<classifier>].jar`.
+fn jar_name(artifact: &str, version: &str, classifier: Option<&str>) -> String {
+    match classifier {
+        Some(classifier) => format!("{artifact}-{version}-{classifier}.jar"),
+        None => format!("{artifact}-{version}.jar"),
+    }
+}
+
+/// The binary jar of a Maven dependency in the local repository:
+/// `<repo>/<group as path>/<artifact>/<version>/<artifact>-<version>[-<classifier>].jar`.
+/// A SNAPSHOT fetched from a repository carries a timestamp in its file name; the
+/// newest such jar is used. Sources and javadoc jars are never returned.
+pub fn maven_binary_jar(
+    repo: &Path,
+    group: &str,
+    artifact: &str,
+    version: &str,
+    classifier: Option<&str>,
+) -> Option<PathBuf> {
+    if !valid_parts(&[group, artifact, version]) {
+        return None;
+    }
+    let dir = repo.join(group.replace('.', "/")).join(artifact).join(version);
+    let exact = dir.join(jar_name(artifact, version, classifier));
+    if exact.is_file() {
+        return Some(exact);
+    }
+    // A SNAPSHOT fetched from a repository: its file name carries a timestamp.
+    let base = version.strip_suffix("-SNAPSHOT")?;
+    newest_jar(&dir, &format!("{artifact}-{base}-"), classifier)
+}
+
+/// The binary jar of a Gradle dependency in the Gradle cache:
+/// `<home>/caches/modules-2/files-2.1/<group>/<artifact>/<version>/<hash>/<artifact>-<version>[-<classifier>].jar`.
+pub fn gradle_binary_jar(
+    home: &Path,
+    group: &str,
+    artifact: &str,
+    version: &str,
+    classifier: Option<&str>,
+) -> Option<PathBuf> {
+    if !valid_parts(&[group, artifact, version]) {
+        return None;
+    }
+    let dir = home.join("caches/modules-2/files-2.1").join(group).join(artifact).join(version);
+    let name = jar_name(artifact, version, classifier);
+    let mut hashes: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
+    hashes.sort();
+    hashes.iter().map(|h| h.join(&name)).find(|p| p.is_file())
+}
+
+/// The newest jar of `dir` whose name starts with `prefix`; sources and javadoc
+/// jars are skipped.
+fn newest_jar(dir: &Path, prefix: &str, classifier: Option<&str>) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+        if !name.starts_with(prefix) || !name.ends_with(".jar") {
+            continue;
+        }
+        if name.ends_with("-sources.jar") || name.ends_with("-javadoc.jar") {
+            continue;
+        }
+        if classifier.is_some_and(|c| !name.ends_with(&format!("-{c}.jar"))) {
+            continue;
+        }
+        let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
+        if best.as_ref().is_none_or(|(at, _)| modified > *at) {
+            best = Some((modified, path));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 /// `<repo>/<group as path>/<artifact>/<version>/<artifact>-<version>(-sources).jar`.
