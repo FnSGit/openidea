@@ -7,7 +7,7 @@
 //! statement ids and where they are written.
 
 use crate::parse_xml;
-use openidea_plugin::{ArtifactEntry, BuildArtifact, Error, Location, Position, Project, Range, host};
+use openidea_plugin::{ArtifactEntry, BuildArtifact, Error, Location, LogLevel, Position, Project, Range, host};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -133,6 +133,10 @@ struct ProjectIndex {
     jars: BTreeMap<String, JarIndex>,
     /// When the project was last used.
     last_used: u64,
+    /// Whether the index is in the storage: an index that does not fit the
+    /// budget is only in the memory, and the next activation reads the jars
+    /// again.
+    persisted: bool,
 }
 
 /// A project of the storage, with the keys its data is stored under.
@@ -158,15 +162,34 @@ impl ClasspathIndex {
     /// plugin's storage.
     ///
     /// The task is reported before every jar and its cancellation stops the
-    /// scan: what was read is kept, the rest is read by the next call.
+    /// scan: what was read is kept, the rest is read by the next call. A
+    /// jar that cannot be read is skipped: the other jars are indexed.
     pub fn ensure(&mut self, project: &Project, task: &host::Task, force: bool) -> Result<(), Error> {
+        self.ensure_with(project, task, force, STORAGE_BUDGET, &read_jar)
+    }
+
+    /// The same, with the storage budget and the jar reader given: the
+    /// tests use a small budget and a reader that fails a jar.
+    fn ensure_with(
+        &mut self,
+        project: &Project,
+        task: &host::Task,
+        force: bool,
+        budget: usize,
+        reader: &dyn Fn(&Project, &BuildArtifact) -> Result<JarIndex, Error>,
+    ) -> Result<(), Error> {
         let root = project.root()?;
         let artifacts = project.build_artifacts()?;
         let now = now();
         let old = load_manifest(&root).unwrap_or(Manifest { root: root.clone(), ..Manifest::default() });
+        // The index of the project in memory: it is the fallback when the
+        // project is not persisted (it does not fit the budget).
+        let previous = self.projects.remove(&root);
+        let in_memory = previous.as_ref().filter(|project| !project.persisted).map(|project| &project.jars);
         let mut jars: BTreeMap<String, JarIndex> = BTreeMap::new();
         let mut records: Vec<ManifestArtifact> = Vec::new();
         let mut writes: Vec<(String, String)> = Vec::new();
+        let mut project_bytes = 0usize;
         let mut cancelled = false;
         let total = artifacts.len() as u32;
         for (done, artifact) in artifacts.iter().enumerate() {
@@ -177,17 +200,46 @@ impl ClasspathIndex {
             task.report(done as u32, Some(total), Some(&artifact.path));
             let key = jar_key(&root, &artifact.path);
             let stored = old.artifacts.iter().find(|a| a.path == artifact.path);
-            let changed = force || stored.is_none_or(|a| a.stamp != artifact.stamp);
-            let (index, bytes) = match load_jar(&key) {
-                Some(found) if !changed => found,
-                _ => {
-                    let index = read_jar(project, artifact)?;
-                    let value = to_json(&index)?;
-                    let bytes = value.len();
+            // The fingerprint the jar was indexed with: the stored one, or
+            // the one in the memory when the project is not persisted.
+            let indexed = stored
+                .map(|artifact| artifact.stamp.clone())
+                .or_else(|| in_memory.and_then(|jars| jars.get(&artifact.path)).map(|index| index.stamp.clone()));
+            let changed = force || indexed.is_none_or(|stamp| stamp != artifact.stamp);
+            // The index of the jar: the stored one when its fingerprint did
+            // not change, else it is read again.
+            let mut index = None;
+            let mut bytes = 0;
+            if !changed {
+                if let Some((stored_index, stored_bytes)) = load_jar(&key) {
+                    index = Some(stored_index);
+                    bytes = stored_bytes;
+                } else if let Some(memory_index) = in_memory.and_then(|jars| jars.get(&artifact.path)) {
+                    // The project is not persisted: its index is in the
+                    // memory, the jar is not read again.
+                    let value = to_json(memory_index)?;
+                    bytes = value.len();
                     writes.push((key.clone(), value));
-                    (index, bytes)
+                    index = Some(memory_index.clone());
                 }
+            }
+            let index = match index {
+                Some(index) => index,
+                None => match reader(project, artifact) {
+                    Ok(index) => {
+                        let value = to_json(&index)?;
+                        bytes = value.len();
+                        writes.push((key.clone(), value));
+                        index
+                    }
+                    Err(error) => {
+                        // A jar that cannot be read does not stop the others.
+                        host::log(LogLevel::Warn, &format!("the jar {} is not indexed: {error}", artifact.path));
+                        continue;
+                    }
+                },
             };
+            project_bytes += key.len() + bytes;
             jars.insert(artifact.path.clone(), index);
             records.push(ManifestArtifact {
                 path: artifact.path.clone(),
@@ -203,30 +255,27 @@ impl ClasspathIndex {
                 let reached = records.iter().any(|r| r.path == record.path);
                 let resolved = artifacts.iter().any(|a| a.path == record.path);
                 if !reached && resolved {
+                    project_bytes += record.key.len() + record.bytes;
                     records.push(record.clone());
                 }
             }
         }
         // The jars the project does not resolve any more are dropped.
-        let dropped: Vec<String> = old
-            .artifacts
-            .iter()
-            .filter(|a| !artifacts.iter().any(|n| n.path == a.path))
-            .map(|a| a.key.clone())
-            .collect();
+        let dropped: Vec<String> =
+            old.artifacts.iter().filter(|a| !records.iter().any(|r| r.path == a.path)).map(|a| a.key.clone()).collect();
         let manifest = Manifest { root: root.clone(), artifacts: records, last_used: now };
-        writes.push((manifest_key(&root), to_json(&manifest)?));
-        // The storage must hold the new data.
-        let mut projected = projected_bytes(&writes, &dropped);
-        free_space(&mut projected, &root);
-        for (key, value) in writes {
-            host::storage::set(&key, &value)?;
-        }
-        for key in dropped {
-            host::storage::delete(&key)?;
-        }
+        let persisted = match persist(&manifest, &old, writes, &dropped, project_bytes, budget) {
+            Ok(persisted) => persisted,
+            Err(error) => {
+                // The index in memory is kept: the project stays usable.
+                if let Some(previous) = previous {
+                    self.projects.insert(root.clone(), previous);
+                }
+                return Err(error);
+            }
+        };
         // The project is in memory now; the oldest one leaves it.
-        self.projects.insert(root.clone(), ProjectIndex { jars, last_used: now });
+        self.projects.insert(root.clone(), ProjectIndex { jars, last_used: now, persisted });
         self.evict_memory(&root);
         if cancelled {
             return Err(Error::Cancelled);
@@ -367,13 +416,66 @@ fn stored_projects() -> Vec<StoredProject> {
     out
 }
 
+/// Writes the index of a project to the storage, keeping the storage
+/// inside the budget.
+///
+/// The projects that do not fit are dropped, oldest first. An index that
+/// does not fit the budget itself is not written at all: it stays in the
+/// memory, its stored keys are dropped and the next activation reads the
+/// jars again. `Ok(false)` says the project was not written.
+fn persist(
+    manifest: &Manifest,
+    old: &Manifest,
+    jar_writes: Vec<(String, String)>,
+    dropped: &[String],
+    project_bytes: usize,
+    budget: usize,
+) -> Result<bool, Error> {
+    let manifest_value = to_json(manifest)?;
+    let manifest_key = manifest_key(&manifest.root);
+    let mut writes = jar_writes;
+    writes.push((manifest_key.clone(), manifest_value.clone()));
+    // The bytes the project takes in the storage.
+    let project_bytes = project_bytes + manifest_key.len() + manifest_value.len();
+    if project_bytes > budget {
+        // The project does not fit: its stored keys are dropped, so the next
+        // activation reads the jars again.
+        let mut projected = storage_bytes(KEY_PREFIX);
+        let keys = old
+            .artifacts
+            .iter()
+            .map(|artifact| artifact.key.clone())
+            .chain(std::iter::once(manifest_key))
+            .chain(dropped.iter().cloned());
+        for key in keys {
+            if let Ok(Some(value)) = host::storage::get(&key) {
+                projected = projected.saturating_sub(key.len() + value.len());
+            }
+            let _ = host::storage::delete(&key);
+        }
+        // The other projects may still fill the storage: the oldest ones go.
+        free_space(&mut projected, &manifest.root, budget);
+        return Ok(false);
+    }
+    // The storage must hold the new data.
+    let mut projected = projected_bytes(&writes, dropped);
+    free_space(&mut projected, &manifest.root, budget);
+    for (key, value) in writes {
+        host::storage::set(&key, &value)?;
+    }
+    for key in dropped {
+        host::storage::delete(key)?;
+    }
+    Ok(true)
+}
+
 /// Drops the data of the least recently used projects until the storage
 /// fits in the budget. The project being written keeps its data.
-fn free_space(projected: &mut usize, keep: &str) {
+fn free_space(projected: &mut usize, keep: &str, budget: usize) {
     let mut projects = stored_projects();
     projects.sort_by_key(|project| project.last_used);
     for project in projects {
-        if *projected <= STORAGE_BUDGET {
+        if *projected <= budget {
             break;
         }
         if project.root == keep {
@@ -392,6 +494,7 @@ fn free_space(projected: &mut usize, keep: &str) {
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+    use std::cell::Cell;
 
     /// The mapper of `a.jar`.
     const USER_XML: &str =
@@ -616,5 +719,73 @@ mod tests {
 
         assert!(matches!(error, Error::Cancelled));
         assert!(index.find("/project", "com.acme.UserMapper", "findById").is_empty());
+    }
+
+    #[test]
+    fn does_not_persist_an_index_that_does_not_fit_the_budget() {
+        let host = MockHost::install();
+        two_jars(&host);
+        let reads = Cell::new(0);
+        let reader = |project: &Project, artifact: &BuildArtifact| {
+            reads.set(reads.get() + 1);
+            read_jar(project, artifact)
+        };
+        let mut index = ClasspathIndex::default();
+
+        // A budget too small for the index of the project.
+        index.ensure_with(&project("/project"), &task(), false, 64, &reader).unwrap();
+
+        // Nothing was written: the index does not fit the budget.
+        assert!(keys().is_empty());
+        // The index is in memory: this instance can answer.
+        assert_eq!(index.find("/project", "com.acme.UserMapper", "findById").len(), 1);
+        // The jars are not read again in this instance.
+        index.ensure_with(&project("/project"), &task(), false, 64, &reader).unwrap();
+        assert_eq!(reads.get(), 2);
+        // Another instance reads them again: nothing was cached.
+        let mut fresh = ClasspathIndex::default();
+        fresh.ensure_with(&project("/project"), &task(), false, 64, &reader).unwrap();
+        assert_eq!(reads.get(), 4);
+    }
+
+    #[test]
+    fn drops_the_stored_index_of_a_project_that_does_not_fit_the_budget() {
+        let host = MockHost::install();
+        two_jars(&host);
+        let mut index = ClasspathIndex::default();
+        index.ensure(&project("/project"), &task(), false).unwrap();
+        assert!(!keys().is_empty());
+
+        // The index does not fit the budget any more: it is not persisted.
+        index.ensure_with(&project("/project"), &task(), false, 64, &read_jar).unwrap();
+
+        // Its stored keys are gone: the next activation reads the jars again.
+        assert!(keys().is_empty());
+        // The index is still in memory.
+        assert_eq!(index.find("/project", "com.acme.UserMapper", "findById").len(), 1);
+    }
+
+    #[test]
+    fn indexes_the_other_jars_when_one_cannot_be_read() {
+        let host = MockHost::install();
+        two_jars(&host);
+        let reader = |project: &Project, artifact: &BuildArtifact| {
+            if artifact.path == "/m2/a.jar" {
+                return Err(Error::Failed("the jar is corrupt".into()));
+            }
+            read_jar(project, artifact)
+        };
+        let mut index = ClasspathIndex::default();
+
+        index.ensure_with(&project("/project"), &task(), false, STORAGE_BUDGET, &reader).unwrap();
+
+        // The jar that could be read is indexed.
+        assert_eq!(index.find("/project", "com.acme.OrderMapper", "listOrders").len(), 1);
+        // The one that failed is a miss.
+        assert!(index.find("/project", "com.acme.UserMapper", "findById").is_empty());
+        // The failed jar is not cached: the next ensure reads it again.
+        assert!(!keys().iter().any(|key| key.contains(&format!(":jar:{:016x}", hash("/m2/a.jar")))));
+        // The failure is not silent.
+        assert!(host.logs().iter().any(|(_, message)| message.contains("/m2/a.jar")));
     }
 }
