@@ -1,4 +1,4 @@
-//! API 1.21: text search over the XML entries of the project's resolved
+//! API 1.20: text search over the XML entries of the project's resolved
 //! dependency jars.
 
 use openidea_plugin::mock::MockHost;

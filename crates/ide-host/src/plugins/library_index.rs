@@ -546,7 +546,7 @@ mod tests {
 
         // A query made while the scanner is blocked returns at once, empty.
         let started = Instant::now();
-        let pending = indexer.search_classpath_text(&root, &query("com.acme.UserMapper"), 10);
+        let pending = indexer.search_classpath_text(&root, &query("com.acme.UserMapper"), 10, || None);
         assert!(pending.matches.is_empty());
         assert!(started.elapsed() < Duration::from_millis(500), "query waited for the background scan");
 
@@ -554,7 +554,7 @@ mod tests {
         gate.1.notify_one();
         wait_until(&indexer, &root, false);
 
-        let found = indexer.search_classpath_text(&root, &query("com.acme.UserMapper"), 10);
+        let found = indexer.search_classpath_text(&root, &query("com.acme.UserMapper"), 10, || None);
         assert_eq!(found.matches.len(), 1);
         assert_eq!(
             found.matches[0].location.path,
@@ -578,7 +578,7 @@ mod tests {
         };
         indexer.refresh_artifacts(&root, &[missing]).unwrap();
         wait_until(&indexer, &root, false);
-        let found = indexer.search_classpath_text(&root, &query("good"), 10);
+        let found = indexer.search_classpath_text(&root, &query("good"), 10, || None);
         assert_eq!(found.matches.len(), 1);
     }
 
@@ -593,7 +593,36 @@ mod tests {
         first.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
         wait_until(&first, &root, false);
         let second = LibraryIndexer::new(cache);
-        let found = second.search_classpath_text(&root, &query("cached"), 10);
+        let found = second.search_classpath_text(&root, &query("cached"), 10, || None);
         assert_eq!(found.matches.len(), 1);
+    }
+
+    #[test]
+    fn a_changed_artifact_stamp_refreshes_on_query_without_blocking_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let old = jar(tmp.path(), "mapper.jar", &[("a.xml", "<mapper namespace=\"old\"/>")]);
+        let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
+        indexer.refresh_artifacts(&root, &[old.clone()]).unwrap();
+        wait_until(&indexer, &root, false);
+
+        // Replace the jar with new XML but keep the old stamp in the index;
+        // the next query supplies the fresh stamp and starts a background scan.
+        let new = jar(tmp.path(), "mapper.jar", &[("a.xml", "<mapper namespace=\"new\"/>")]);
+        let gate = Arc::new((StdMutex::new(false), Condvar::new()));
+        indexer.inner.write().read_gate = Some(gate.clone());
+        let started = Instant::now();
+        let pending = indexer.search_classpath_text(&root, &query("old"), 10, || Some(vec![new.clone()]));
+        assert!(started.elapsed() < Duration::from_millis(500), "query waited for the scheduled scan");
+        assert_eq!(pending.matches.len(), 1, "the previous index is served while the scan runs");
+        wait_until(&indexer, &root, true);
+
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_one();
+        wait_until(&indexer, &root, false);
+        let found = indexer.search_classpath_text(&root, &query("new"), 10, || Some(vec![new.clone()]));
+        assert_eq!(found.matches.len(), 1);
+        let _ = new;
     }
 }
