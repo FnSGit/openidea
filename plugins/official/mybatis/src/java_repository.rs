@@ -435,15 +435,22 @@ fn call_paren(toks: &[Tok], header: &[usize]) -> Option<usize> {
     None
 }
 
-/// A declared variable: its type, its name, whether it is `final` and — for a
-/// variable initialized with a string literal — that literal's value.
+/// A declared variable: its type as it is written, its name, whether it is
+/// `final` and — for a variable initialized with a string literal — that
+/// literal's value.
 #[derive(Clone)]
 struct Var {
-    ty: String,
+    /// The type as it is written (`a.b.C` or `C`).
+    raw: String,
     name: String,
     value: Option<String>,
     /// Whether the variable is `final`: only a final variable keeps its value.
     is_final: bool,
+}
+
+/// The simple name of a type written as `raw` (`a.b.C` is `C`).
+fn simple_name(raw: &str) -> &str {
+    raw.rsplit('.').next().unwrap_or(raw)
 }
 
 /// The variables a member's header declares.
@@ -512,17 +519,17 @@ fn declarator(toks: &[Tok], group: &[usize], previous: Option<&Var>) -> Option<V
     let name_at = decl.iter().rposition(|&i| toks[i].kind == Kind::Ident)?;
     let name = toks[decl[name_at]].text.clone();
     // The type is the part before the name; a generic type's arguments are
-    // skipped, and a qualified type keeps its last name (`a.b.C` is `C`).
+    // skipped, and a qualified type keeps every name (`a.b.C` is `a.b.C`).
     let base: Vec<usize> = decl[..name_at].iter().copied().take_while(|&i| !toks[i].is('<')).collect();
     let found =
         base.iter().rev().find_map(|&i| if toks[i].kind == Kind::Ident { Some(toks[i].text.clone()) } else { None });
-    let ty = match found {
-        Some(ty) => ty,
-        None => previous?.ty.clone(),
+    let raw = match found {
+        Some(_) => written_type(toks, &base)?,
+        None => previous?.raw.clone(),
     };
     // A keyword is never a type: a nested class (`class Inner`) is not a
     // variable.
-    if is_keyword(&ty) {
+    if is_keyword(simple_name(&raw)) {
         return None;
     }
     let value = assign.and_then(|n| {
@@ -530,7 +537,24 @@ fn declarator(toks: &[Tok], group: &[usize], previous: Option<&Var>) -> Option<V
         let end = group.last()? + 1;
         single_literal(toks, first, end)
     });
-    Some(Var { ty, name, value, is_final })
+    Some(Var { raw, name, value, is_final })
+}
+
+/// The type a declaration writes, as it is written: `a.b.C` or `C`. The
+/// array brackets are left out.
+fn written_type(toks: &[Tok], base: &[usize]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for &i in base {
+        let t = &toks[i];
+        if t.kind == Kind::Ident {
+            parts.push(t.text.clone());
+        } else if !t.is('.') && !t.is('[') && !t.is(']') {
+            // A token the type does not spell out: only the simple name is
+            // known.
+            return parts.pop();
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("."))
 }
 
 /// The variables declared inside a method body.
@@ -582,12 +606,13 @@ fn var_decls(toks: &[Tok], i: usize, hi: usize) -> Option<Decl> {
     if first.kind != Kind::Ident || is_keyword(&first.text) {
         return None;
     }
-    let mut ty = first.text.clone();
+    let mut parts: Vec<String> = vec![first.text.clone()];
     j += 1;
     while j + 1 < hi && toks[j].is('.') && toks[j + 1].kind == Kind::Ident {
-        ty = toks[j + 1].text.clone();
+        parts.push(toks[j + 1].text.clone());
         j += 2;
     }
+    let raw = parts.join(".");
     if j < hi && toks[j].is('<') {
         j = match_angle(toks, j, hi)? + 1;
     }
@@ -611,7 +636,7 @@ fn var_decls(toks: &[Tok], i: usize, hi: usize) -> Option<Decl> {
             value = single_literal(toks, start, end);
             j = end;
         }
-        vars.push(Var { ty: ty.clone(), name, value, is_final });
+        vars.push(Var { raw: raw.clone(), name, value, is_final });
         // A comma starts another name of the same type.
         if !toks.get(j).is_some_and(|t| t.is(',')) {
             break;
@@ -705,7 +730,7 @@ impl Scope {
     /// that is not final can still change, so its initializer is not read as
     /// a constant.
     fn declare(&mut self, var: &Var) {
-        self.types.insert(var.name.clone(), var.ty.clone());
+        self.types.insert(var.name.clone(), simple_name(&var.raw).to_owned());
         match &var.value {
             Some(value) if var.is_final => {
                 self.consts.insert(var.name.clone(), value.clone());
@@ -1003,6 +1028,35 @@ pub fn parse_class(text: &str) -> JavaClass {
     JavaClass { name, imports: scan.imports, methods }
 }
 
+/// The types the file declares for each name, as they are written: a field
+/// of the class, a parameter of one of its methods or a local variable of
+/// one of its methods.
+fn declared_types(toks: &[Tok], scan: &FileScan) -> BTreeMap<String, BTreeSet<String>> {
+    let mut types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let Some((open, close)) = scan.body else { return types };
+    let members = members(toks, open, close);
+    for member in &members {
+        if call_paren(toks, &member.header).is_some() {
+            continue;
+        }
+        for var in declarators(toks, &member.header) {
+            types.entry(var.name).or_default().insert(var.raw);
+        }
+    }
+    for member in &members {
+        let Some(paren) = call_paren(toks, &member.header) else { continue };
+        // A parameter shadows a field of the same name.
+        for var in params(toks, paren) {
+            types.entry(var.name).or_default().insert(var.raw);
+        }
+        let Some((body_open, body_close)) = member.body else { continue };
+        for var in locals(toks, body_open + 1, body_close) {
+            types.entry(var.name).or_default().insert(var.raw);
+        }
+    }
+    types
+}
+
 /// The type of the variable `receiver` is declared with, if the file declares
 /// one: a field of the class, a parameter of one of its methods or a local
 /// variable of one of its methods.
@@ -1012,33 +1066,54 @@ pub fn parse_class(text: &str) -> JavaClass {
 pub fn resolve_receiver_type(text: &str, receiver: &str) -> Option<String> {
     let toks = lex(text);
     let scan = scan(&toks);
-    let (open, close) = scan.body?;
-    let members = members(&toks, open, close);
-    let mut types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for member in &members {
-        if call_paren(&toks, &member.header).is_some() {
-            continue;
-        }
-        for var in declarators(&toks, &member.header) {
-            types.entry(var.name).or_default().insert(var.ty);
-        }
-    }
-    for member in &members {
-        let Some(paren) = call_paren(&toks, &member.header) else { continue };
-        // A parameter shadows a field of the same name.
-        for var in params(&toks, paren) {
-            types.entry(var.name).or_default().insert(var.ty);
-        }
-        let Some((body_open, body_close)) = member.body else { continue };
-        for var in locals(&toks, body_open + 1, body_close) {
-            types.entry(var.name).or_default().insert(var.ty);
-        }
-    }
+    let types = declared_types(&toks, &scan);
     let types = types.get(receiver)?;
-    if types.len() != 1 {
+    let names: BTreeSet<&str> = types.iter().map(|raw| simple_name(raw)).collect();
+    if names.len() != 1 {
         return None;
     }
-    types.iter().next().cloned()
+    names.into_iter().next().map(str::to_owned)
+}
+
+/// The fully qualified name of the class the variable `receiver` is declared
+/// with, if the file declares one.
+///
+/// A qualified type is taken as it is written (`a.b.C` is `a.b.C`); a simple
+/// name is resolved through the file's imports and its package, so two
+/// classes of the same name in different packages are told apart.
+///
+/// A name declared with more than one class is ambiguous — the caller cannot
+/// tell which declaration it is looking at — and reports no class at all.
+pub fn resolve_receiver_class(text: &str, receiver: &str) -> Option<String> {
+    let toks = lex(text);
+    let scan = scan(&toks);
+    let res = Resolution { imports: &scan.imports, wildcards: &scan.wildcards, package: scan.package.as_deref() };
+    let types = declared_types(&toks, &scan);
+    let mut classes: BTreeSet<String> = BTreeSet::new();
+    for raw in types.get(receiver)? {
+        let Some(class) = qualify(raw, &res) else { continue };
+        classes.insert(class);
+    }
+    if classes.len() != 1 {
+        return None;
+    }
+    classes.into_iter().next()
+}
+
+/// The fully qualified name of the type written as `raw`: a qualified type
+/// is taken as it is written, a simple name is resolved through the file's
+/// imports and its package.
+fn qualify(raw: &str, res: &Resolution) -> Option<String> {
+    if raw.contains('.') {
+        return Some(raw.to_owned());
+    }
+    match res.class(raw) {
+        Some(class) => Some(class),
+        // The file is in no package: the class is in the default package.
+        None if res.package.is_none() && res.wildcards.is_empty() => Some(raw.to_owned()),
+        // Several wildcard imports leave the name ambiguous.
+        None => None,
+    }
 }
 
 /// The statements the method named `method_name` calls.
@@ -1449,7 +1524,7 @@ fn is_dao_receiver(receiver: &str, scope: &Scope) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_class, resolve_receiver_type, statement_refs};
+    use super::{parse_class, resolve_receiver_class, resolve_receiver_type, statement_refs};
 
     const REPOSITORY: &str = r#"package com.dcits.cisp.repository;
 
@@ -1819,6 +1894,49 @@ public class OrderRepository {
 }
 "#;
         assert_eq!(resolve_receiver_type(source, "repo").as_deref(), Some("UserRepository"));
+    }
+
+    #[test]
+    fn resolves_the_receiver_class_through_the_import() {
+        let source = r#"package cn.com.uccb.isp.batch.step;
+
+import cn.com.uccb.isp.repository.IspSignBusiInfoRepository;
+
+public class IspOrgRevamegMigrateStep {
+    private IspSignBusiInfoRepository ispSignBusiInfoRepository;
+
+    public void migrate() {
+        ispSignBusiInfoRepository.updateAfairByPkNo(info);
+    }
+}
+"#;
+        assert_eq!(
+            resolve_receiver_class(source, "ispSignBusiInfoRepository").as_deref(),
+            Some("cn.com.uccb.isp.repository.IspSignBusiInfoRepository")
+        );
+        // A qualified type is taken as it is written.
+        let source = r#"public class MigrateStep {
+    private cn.com.uccb.isp.repository.IspSignBusiInfoRepository repo;
+}
+"#;
+        assert_eq!(
+            resolve_receiver_class(source, "repo").as_deref(),
+            Some("cn.com.uccb.isp.repository.IspSignBusiInfoRepository")
+        );
+    }
+
+    #[test]
+    fn reports_no_class_for_an_ambiguous_receiver() {
+        let source = r#"public class MigrateStep {
+    private UserRepository repo;
+
+    public void migrate() {
+        OtherRepository repo = openOther();
+        repo.save();
+    }
+}
+"#;
+        assert_eq!(resolve_receiver_class(source, "repo"), None);
     }
 
     #[test]

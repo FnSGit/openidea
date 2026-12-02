@@ -27,6 +27,8 @@ const MAX_INDEXED: usize = 1024;
 const MAX_OTHER_MAPPERS: usize = 32;
 /// Files declaring one namespace that are tried (normally one).
 const MAX_MAPPERS: u32 = 64;
+/// Files of one simple name that are read (the right package is picked).
+const MAX_TYPES: u32 = 16;
 const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
 
 /// A named thing and where its name is.
@@ -883,15 +885,25 @@ impl Navigator {
         paths
     }
 
-    /// The source of the class named `ty` in the project, when it is there.
-    fn type_source(project: &Project, ty: &str) -> Option<String> {
+    /// The source of the class named `class` in the project, when it is
+    /// there.
+    ///
+    /// The class is picked by its fully qualified name: the files of the
+    /// simple name are read and the one declaring that class is the answer,
+    /// so two classes of the same name in different packages do not mix.
+    fn type_source(project: &Project, class: &str) -> Option<String> {
+        let simple = class.rsplit('.').next().unwrap_or(class);
         // A Java name only: anything else would be read as a glob.
-        if ty.is_empty() || !ty.chars().all(|c| ident(c) || c == '.') {
+        if simple.is_empty() || !simple.chars().all(ident) {
             return None;
         }
-        let rel = format!("**/{}.java", ty.replace('.', "/"));
-        let path = project.find_files(&rel, 1).ok()?.into_iter().next()?;
-        project.read_file(&path).ok()
+        for path in project.find_files(&format!("**/{simple}.java"), MAX_TYPES).unwrap_or_default() {
+            let Ok(text) = project.read_file(&path) else { continue };
+            if java_repository::parse_class(&text).name.as_deref() == Some(class) {
+                return Some(text);
+            }
+        }
+        None
     }
 
     /// The links of a repository class and of the calls on one: the
@@ -913,15 +925,15 @@ impl Navigator {
         let mut sources: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut named: BTreeMap<(String, String), Vec<java_repository::StatementRef>> = BTreeMap::new();
         for call in java_repository::calls(&doc.text) {
-            let ty = types
+            let class = types
                 .entry(call.receiver.clone())
-                .or_insert_with(|| java_repository::resolve_receiver_type(&doc.text, &call.receiver))
+                .or_insert_with(|| java_repository::resolve_receiver_class(&doc.text, &call.receiver))
                 .clone();
-            let Some(ty) = ty else { continue };
-            let source = sources.entry(ty.clone()).or_insert_with(|| Self::type_source(&project, &ty)).clone();
+            let Some(class) = class else { continue };
+            let source = sources.entry(class.clone()).or_insert_with(|| Self::type_source(&project, &class)).clone();
             let Some(source) = source else { continue };
             let statements = named
-                .entry((ty, call.method.name.clone()))
+                .entry((class, call.method.name.clone()))
                 .or_insert_with(|| java_repository::statement_refs(&source, &call.method.name));
             for statement in statements.iter() {
                 self.push_statement(&project, &call.method, statement, &mut out);
@@ -1104,6 +1116,9 @@ impl Navigator {
             let mut out = Vec::new();
             // `<mapper namespace>` → the interface; statement ids → methods.
             let interface = Self::java_for(&project, &ns.name);
+            // The statements the interface has a method for: they are the
+            // interface's own.
+            let mut covered: BTreeSet<String> = BTreeSet::new();
             if let Some((path, java)) = &interface {
                 let simple = ns.name.rsplit('.').next().unwrap_or(&ns.name).to_owned();
                 if let Some(decl) = &java.decl {
@@ -1118,6 +1133,7 @@ impl Navigator {
                     let tip = format!("{simple}.{}()", m.name);
                     Some((s.clone(), Location { path: path.clone(), range: m.range }, tip))
                 }));
+                covered = java.methods.iter().map(|(m, _)| m.name.clone()).collect();
             }
             // resultMap / sql references resolve even when the interface is missing.
             self.other_mappers.clear();
@@ -1131,11 +1147,15 @@ impl Navigator {
                     out.push((r.clone(), target, format!("sql {}", r.name)));
                 }
             }
-            // The statements of this file that a repository method in the
-            // project names: the method's declaration is the target. A
-            // namespace a mapper interface claims is the interface's own.
-            let ids: Vec<String> = xml.statements.iter().map(|s| s.name.clone()).collect();
-            let ids = if interface.is_none() { ids } else { Vec::new() };
+            // The statements no mapper interface method covers: a repository
+            // method in the project may name them, and its declaration is
+            // the target.
+            let ids: Vec<String> = xml
+                .statements
+                .iter()
+                .map(|s| s.name.clone())
+                .filter(|id| !id.is_empty() && !covered.contains(id))
+                .collect();
             if !ids.is_empty() {
                 let methods = self.repository_methods(&project, &ns.name, &ids);
                 for statement in &xml.statements {
@@ -1401,21 +1421,38 @@ mod tests {
 
     /// A mapper XML, found by the namespace search like the host's Find in Files would.
     fn add_mapper(host: &MockHost, path: &'static str, text: &'static str) {
+        add_mapper_with(host, path, text, &[])
+    }
+
+    /// A mapper XML and the Java files the statement search looks at, like
+    /// the host's Find in Files would.
+    fn add_mapper_with(host: &MockHost, path: &'static str, text: &'static str, java: &[(&'static str, &'static str)]) {
         host.add_file(path, text);
+        let java: Vec<(&'static str, &'static str)> = java.to_vec();
         host.on_search(move |query, _| {
+            let hit = |line: u32, path: &str| TextMatch {
+                location: Location {
+                    path: path.into(),
+                    range: Range::new(Position::new(line, 0), Position::new(line, 0)),
+                },
+                line: String::new(),
+            };
+            if query.include.first().map(String::as_str) == Some("**/*.java") {
+                // The statement search: the Java files that spell the id.
+                let ids: Vec<String> = query.pattern.split('|').map(|id| id.replace('\\', "")).collect();
+                let mut matches = Vec::new();
+                for (java_path, java_text) in &java {
+                    let line = java_text.lines().position(|l| ids.iter().any(|id| l.contains(id)));
+                    if let Some(line) = line {
+                        matches.push(hit(line as u32, &format!("/project/{}", java_path)));
+                    }
+                }
+                return Ok(TextSearch { matches, limit_hit: false });
+            }
             assert!(query.regex && query.include == ["**/*.xml"], "{query:?}");
             let namespace = query.pattern.split(r#"["']"#).nth(1).unwrap_or_default().replace('\\', "");
             let line = text.lines().position(|l| l.contains(&format!("namespace=\"{namespace}\"")));
-            let matches = line
-                .map(|line| TextMatch {
-                    location: Location {
-                        path: format!("/project/{path}"),
-                        range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
-                    },
-                    line: String::new(),
-                })
-                .into_iter()
-                .collect();
+            let matches = line.map(|line| hit(line as u32, &format!("/project/{path}"))).into_iter().collect();
             Ok(TextSearch { matches, limit_hit: false })
         });
     }
@@ -2163,5 +2200,145 @@ mod tests {
         let step = doc(STEP_PATH, "java", STEP_JAVA);
         let at = Position::new(10, column(STEP_JAVA, 10, "updateAfairByPkNo"));
         assert!(n.definition(&step, at).is_empty());
+    }
+
+    /// A mapper interface without the method the XML holds.
+    const MAPPER_WITHOUT_METHOD: &str =
+        concat!("package com.acme;\n", "\n", "public interface UserMapper {\n", "    int count();\n", "}\n");
+
+    const MAPPER_XML: &str = concat!(
+        "<?xml version=\"1.0\"?>\n",
+        "<mapper namespace=\"com.acme.UserMapper\">\n",
+        "  <select id=\"findById\" resultType=\"User\">\n",
+        "    select * from users where id = #{id}\n",
+        "  </select>\n",
+        "</mapper>\n"
+    );
+
+    /// A repository that names the mapper's statement.
+    const ORDER_REPOSITORY: &str = concat!(
+        "package com.acme;\n",
+        "\n",
+        "public class OrderRepository {\n",
+        "    private DaoSupport daoSupport;\n",
+        "\n",
+        "    public void load(Long id) {\n",
+        "        daoSupport.update(\"com.acme.UserMapper.findById\", id);\n",
+        "    }\n",
+        "}\n"
+    );
+
+    /// A statement the mapper interface has no method for is found through
+    /// the repository method that names it.
+    #[test]
+    fn a_repository_method_is_found_when_the_mapper_has_no_method() {
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserMapper.java", MAPPER_WITHOUT_METHOD);
+        host.add_file("src/main/java/com/acme/OrderRepository.java", ORDER_REPOSITORY);
+        add_mapper_with(
+            &host,
+            "src/main/resources/mapper/UserMapper.xml",
+            MAPPER_XML,
+            &[("src/main/java/com/acme/OrderRepository.java", ORDER_REPOSITORY)],
+        );
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let xml = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", MAPPER_XML);
+        let at = Position::new(2, column(MAPPER_XML, 2, "findById"));
+        let to = n.definition(&xml, at);
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert!(to[0].path.ends_with("OrderRepository.java"), "{:?}", to[0].path);
+        assert_eq!(to[0].range.start, Position::new(5, column(ORDER_REPOSITORY, 5, "load")));
+    }
+
+    /// The same repository name in another package, naming another statement.
+    const REPOSITORY_JAVA_A: &str = concat!(
+        "package a;\n",
+        "\n",
+        "import com.dcits.cisp.entity.IspSignBusiInfo;\n",
+        "\n",
+        "public class IspSignBusiInfoRepository {\n",
+        "    private DaoSupport daoSupport;\n",
+        "\n",
+        "    public void updateAfairByPkNo(IspSignBusiInfo info) {\n",
+        "        daoSupport.update(IspSignBusiInfo.class.getName().concat(\".updateByPkNoOther\"), info);\n",
+        "    }\n",
+        "}\n"
+    );
+
+    /// The repository the caller imports.
+    const REPOSITORY_JAVA_B: &str = concat!(
+        "package b;\n",
+        "\n",
+        "import com.dcits.cisp.entity.IspSignBusiInfo;\n",
+        "\n",
+        "public class IspSignBusiInfoRepository {\n",
+        "    private DaoSupport daoSupport;\n",
+        "\n",
+        "    public void updateAfairByPkNo(IspSignBusiInfo info) {\n",
+        "        daoSupport.update(IspSignBusiInfo.class.getName().concat(\".updateByPkNo\"), info);\n",
+        "    }\n",
+        "}\n"
+    );
+
+    /// The caller that imports the repository of another package.
+    const STEP_JAVA_B: &str = concat!(
+        "package cn.com.uccb.isp.batch.step;\n",
+        "\n",
+        "import com.dcits.cisp.entity.IspSignBusiInfo;\n",
+        "import b.IspSignBusiInfoRepository;\n",
+        "\n",
+        "public class IspOrgRevamegMigrateStep {\n",
+        "    private IspSignBusiInfoRepository ispSignBusiInfoRepository;\n",
+        "    private IspSignBusiInfo info;\n",
+        "\n",
+        "    public void migrate() {\n",
+        "        ispSignBusiInfoRepository.updateAfairByPkNo(info);\n",
+        "    }\n",
+        "}\n"
+    );
+
+    /// The same name in two packages: the caller's import says which one it
+    /// is, and the other one is not the repository.
+    #[test]
+    fn a_duplicate_simple_name_in_another_package_is_not_the_repository() {
+        let host = MockHost::install();
+        host.add_file("src/main/java/a/IspSignBusiInfoRepository.java", REPOSITORY_JAVA_A);
+        host.add_file("src/main/java/b/IspSignBusiInfoRepository.java", REPOSITORY_JAVA_B);
+        host.add_file("src/main/java/cn/com/uccb/isp/batch/step/IspOrgRevamegMigrateStep.java", STEP_JAVA_B);
+        host.add_file("src/main/resources/mapper/IspSignBusiInfoMapper.xml", STUB_XML);
+        host.add_file("src/main/resources/mapper/IspSignBusiInfoMapper_ext.xml", BUSINESS_XML);
+        host.add_file("pom.xml", "<project/>");
+        let files: Vec<(&str, &str)> = vec![
+            ("/project/src/main/java/a/IspSignBusiInfoRepository.java", REPOSITORY_JAVA_A),
+            ("/project/src/main/java/b/IspSignBusiInfoRepository.java", REPOSITORY_JAVA_B),
+            ("/project/src/main/java/cn/com/uccb/isp/batch/step/IspOrgRevamegMigrateStep.java", STEP_JAVA_B),
+            ("/project/src/main/resources/mapper/IspSignBusiInfoMapper.xml", STUB_XML),
+            ("/project/src/main/resources/mapper/IspSignBusiInfoMapper_ext.xml", BUSINESS_XML),
+        ];
+        host.on_search(move |query, _| {
+            let namespace = query.pattern.split(r#"["']"#).nth(1).unwrap_or_default().replace('\\', "");
+            let mut matches = Vec::new();
+            for (path, text) in &files {
+                let Some(line) = text.lines().position(|l| l.contains(&format!("namespace=\"{namespace}\""))) else {
+                    continue;
+                };
+                matches.push(TextMatch {
+                    location: Location {
+                        path: (*path).into(),
+                        range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
+                    },
+                    line: String::new(),
+                });
+            }
+            Ok(TextSearch { matches, limit_hit: false })
+        });
+        let mut n = Navigator::default();
+        let step =
+            doc("/project/src/main/java/cn/com/uccb/isp/batch/step/IspOrgRevamegMigrateStep.java", "java", STEP_JAVA_B);
+        let at = Position::new(10, column(STEP_JAVA_B, 10, "updateAfairByPkNo"));
+        let to = n.definition(&step, at);
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert!(to[0].path.ends_with("IspSignBusiInfoMapper_ext.xml"), "{:?}", to[0].path);
     }
 }
