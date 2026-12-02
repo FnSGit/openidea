@@ -579,12 +579,37 @@ impl Scope {
     fn of(vars: impl Iterator<Item = Var>) -> Scope {
         let mut scope = Scope::default();
         for var in vars {
-            scope.types.insert(var.name.clone(), var.ty);
-            if let Some(value) = var.value {
-                scope.consts.insert(var.name, value);
-            }
+            scope.declare(&var);
         }
         scope
+    }
+
+    /// A declaration: the name has the type, and holds the literal only when
+    /// the declaration gives it one. A declaration without a literal takes
+    /// the place of a constant of the same name.
+    fn declare(&mut self, var: &Var) {
+        self.types.insert(var.name.clone(), var.ty.clone());
+        match &var.value {
+            Some(value) => {
+                self.consts.insert(var.name.clone(), value.clone());
+            }
+            None => {
+                self.consts.remove(&var.name);
+            }
+        }
+    }
+
+    /// An assignment: the name holds the literal only when the assigned
+    /// expression is one. A later assignment replaces an earlier constant.
+    fn assign(&mut self, name: &str, value: Option<&str>) {
+        match value {
+            Some(value) => {
+                self.consts.insert(name.to_owned(), value.to_owned());
+            }
+            None => {
+                self.consts.remove(name);
+            }
+        }
     }
 }
 
@@ -841,13 +866,11 @@ pub fn parse_class(text: &str) -> JavaClass {
             if scan.class_name.as_deref() == Some(name_tok.text.as_str()) {
                 continue;
             }
-            let locals = locals(&toks, body_open + 1, body_close);
-            let scope = Scope::of(fields.iter().cloned().chain(locals.iter().cloned()));
             let statements = statements_in(
                 &toks,
                 body_open + 1,
                 body_close,
-                &scope,
+                &fields,
                 &scan.imports,
                 scan.package.as_deref(),
                 &mut positions,
@@ -898,62 +921,119 @@ pub fn statement_refs(text: &str, method_name: &str) -> Vec<StatementRef> {
 }
 
 /// The statements the calls inside `lo..hi` name.
+///
+/// The walk follows the method body in order: a declaration or an assignment
+/// changes what the names around it hold, so a key is read with the values
+/// the method has at that point. A call is read wherever it stands — also
+/// inside another call's arguments — and every call is read once.
 fn statements_in(
     toks: &[Tok],
     lo: usize,
     hi: usize,
-    scope: &Scope,
+    fields: &[Var],
     imports: &BTreeMap<String, String>,
     package: Option<&str>,
     positions: &mut Positions,
 ) -> Vec<StatementRef> {
+    let mut scope = Scope::of(fields.iter().cloned());
     let mut out: Vec<StatementRef> = Vec::new();
     let mut i = lo;
-    while i + 3 < hi {
-        if toks[i].kind != Kind::Ident
-            || !toks[i + 1].is('.')
-            || toks[i + 2].kind != Kind::Ident
-            || !toks[i + 3].is('(')
+    let mut at_start = true;
+    while i < hi {
+        let t = &toks[i];
+        if t.kind == Kind::Punct && (t.is(';') || t.is('{') || t.is('}')) {
+            at_start = true;
+            i += 1;
+            continue;
+        }
+        // A declaration at the start of a statement.
+        if at_start && let Some((var, next)) = var_decl(toks, i, hi) {
+            scope.declare(&var);
+            i = next + 1;
+            at_start = false;
+            continue;
+        }
+        // An assignment: the name holds what is assigned to it.
+        if t.kind == Kind::Ident
+            && toks.get(i + 1).is_some_and(|n| n.is('='))
+            && !toks.get(i + 2).is_some_and(|n| n.is('='))
         {
+            scope.assign(&t.text, literal_value(toks, i + 2, hi).as_deref());
             i += 1;
+            at_start = false;
             continue;
         }
-        let receiver = toks[i].text.clone();
-        let Some(close) = match_paren(toks, i + 3) else {
-            i += 1;
-            continue;
-        };
-        if close >= hi {
-            i += 1;
-            continue;
-        }
-        if is_dao_receiver(&receiver, scope) {
-            let arg_lo = i + 4;
-            let mut arg_hi = close;
-            let mut depth = 0i32;
-            for (j, t) in toks.iter().enumerate().take(close).skip(arg_lo) {
-                if t.kind != Kind::Punct {
-                    continue;
-                }
-                if t.is('(') || t.is('[') {
-                    depth += 1;
-                } else if t.is(')') || t.is(']') {
-                    depth -= 1;
-                } else if t.is(',') && depth == 0 {
-                    arg_hi = j;
-                    break;
-                }
-            }
-            if arg_hi > arg_lo
-                && let Some(segs) = eval_expr(toks, arg_lo, arg_hi, scope, imports, package)
-                && let Some(statement) = statement_of(&segs, toks, arg_lo, arg_hi, positions)
+        // A call: its first argument may name a statement.
+        if t.kind == Kind::Ident
+            && toks.get(i + 1).is_some_and(|n| n.is('.'))
+            && toks.get(i + 2).is_some_and(|n| n.kind == Kind::Ident)
+            && toks.get(i + 3).is_some_and(|n| n.is('('))
+        {
+            let receiver = t.text.clone();
+            if let Some(close) = match_paren(toks, i + 3)
+                && close < hi
+                && is_dao_receiver(&receiver, &scope)
             {
-                out.push(statement);
+                let arg_lo = i + 4;
+                let arg_hi = first_argument_end(toks, arg_lo, close);
+                if arg_hi > arg_lo
+                    && let Some(segs) = eval_expr(toks, arg_lo, arg_hi, &scope, imports, package)
+                    && let Some(statement) = statement_of(&segs, toks, arg_lo, arg_hi, positions)
+                {
+                    out.push(statement);
+                }
             }
         }
-        i = close + 1;
+        at_start = false;
+        i += 1;
     }
     out
+}
+
+/// The end of the first argument of a call: the comma that ends it, or the
+/// call's closing parenthesis.
+fn first_argument_end(toks: &[Tok], lo: usize, close: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate().take(close).skip(lo) {
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        if t.is('(') || t.is('[') {
+            depth += 1;
+        } else if t.is(')') || t.is(']') {
+            depth -= 1;
+        } else if t.is(',') && depth == 0 {
+            return i;
+        }
+    }
+    close
+}
+
+/// The value of the expression at `from`, when it is a string literal.
+fn literal_value(toks: &[Tok], from: usize, hi: usize) -> Option<String> {
+    let end = end_of_statement(toks, from, hi);
+    if end == from + 1 && toks[from].kind == Kind::Str {
+        return Some(toks[from].text.clone());
+    }
+    None
+}
+
+/// The semicolon that ends the statement at `from`.
+fn end_of_statement(toks: &[Tok], from: usize, hi: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, t) in toks.iter().enumerate().take(hi).skip(from) {
+        if t.kind != Kind::Punct {
+            continue;
+        }
+        if t.is('(') || t.is('[') {
+            depth += 1;
+        } else if t.is(')') || t.is(']') {
+            depth -= 1;
+        } else if t.is(';') && depth == 0 {
+            return i;
+        }
+    }
+    hi
 }
 
 /// Whether a call on `receiver` names a statement: the receiver is declared
@@ -1096,6 +1176,22 @@ public class OrderRepository {
     }
 
     #[test]
+    fn finds_a_statement_inside_a_helper_calls_arguments() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        daoSupport.update(daoSupport.selectOne("com.acme.Mapper.selectById"), order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "selectById");
+    }
+
+    #[test]
     fn reads_a_repository_with_comments_and_annotations() {
         let source = r#"package com.acme.repository;
 
@@ -1143,6 +1239,70 @@ public class OrderRepository {
 
     public void save() {
         helper.update("com.acme.Mapper.insertOrder", order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn finds_a_statement_in_a_nested_call() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        wrap(daoSupport.update("com.acme.Mapper.insertOrder", order));
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "insertOrder");
+    }
+
+    #[test]
+    fn drops_a_constant_that_was_reassigned() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        String id = "insertOrder";
+        id = dynamicId();
+        daoSupport.update("com.acme.Mapper." + id, order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn keeps_a_constant_that_is_used_before_it_is_reassigned() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        String id = "insertOrder";
+        daoSupport.update("com.acme.Mapper." + id, order);
+        id = dynamicId();
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "insertOrder");
+    }
+
+    #[test]
+    fn a_local_without_a_literal_shadows_a_field_constant() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+    private String key = "com.acme.Mapper.insertOrder";
+
+    public void save() {
+        String key = dynamicKey();
+        daoSupport.update(key, order);
     }
 }
 "#;
