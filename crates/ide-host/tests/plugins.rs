@@ -241,8 +241,9 @@ impl PluginWorkspace for TestWorkspace {
             dependencies: vec![snakeyaml],
         };
         Ok(BuildGraph {
-            maven: vec![app],
-            gradle: vec![GradleModule { path: ":web".into(), dir: "web".into(), reports: vec![report] }],
+            maven: vec![MavenModule { project: app, scope: 0 }],
+            gradle: vec![GradleModule { path: ":web".into(), scope: 0, dir: "web".into(), reports: vec![report] }],
+            scopes: Vec::new(),
         })
     }
     /// The jars the fixture project resolved.
@@ -628,7 +629,7 @@ fn the_entries_of_a_resolved_jar_are_read() {
     let f = fixture(Limits::default());
     let jar = f.project.join("lib/mapper.jar");
     mapper_jar(&jar);
-    let path = jar.to_string_lossy().into_owned();
+    let path = to_ipc(&jar);
     f.workspace.artifacts.lock().push(ide_plugin::BuildArtifact { path: path.clone(), stamp: "1:2".into() });
 
     let artifacts = f.workspace.build_artifacts(&f.project).unwrap();
@@ -649,7 +650,7 @@ fn the_entries_of_a_resolved_jar_are_read() {
     assert_eq!(classes[0].text, None);
 
     // A jar the project never resolved is refused.
-    let other = f.project.join("lib/other.jar").to_string_lossy().into_owned();
+    let other = to_ipc(&f.project.join("lib/other.jar"));
     assert!(f.workspace.build_artifact_entries(&f.project, &[other], "**/*.xml", 10).is_err());
 }
 

@@ -67,7 +67,7 @@ pub mod web;
 mod websocket;
 
 pub use api::{CredentialSecretStore, FileSecretStore, HostWorkspace, PluginWorkspace, SecretStore};
-pub use build_graph::{BuildGraph, GradleModule};
+pub use build_graph::{BuildGraph, BuildScope, GradleModule, MavenModule};
 pub use docs::{MAX_PLUGIN_DOC, PluginDocs, explain_capabilities, plugin_docs};
 pub(crate) use hover::merge as merge_hover;
 pub use icons::{

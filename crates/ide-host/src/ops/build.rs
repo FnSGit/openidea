@@ -645,6 +645,11 @@ pub(crate) fn analyzed_dependencies(
 ) -> IdeResult<crate::plugins::BuildGraph> {
     let mut graph = crate::plugins::BuildGraph::default();
     for scope in workspace::scopes(project, config)?.iter().filter(|s| root == project.root || s.root == root) {
+        // Every module keeps the scope it comes from: its directory is relative
+        // to the root of that scope, and its repository is the one of its own
+        // settings.
+        let scope_index = graph.scopes.len();
+        graph.scopes.push(crate::plugins::BuildScope { root: scope.root.clone(), settings: scope.settings.clone() });
         let settings = &scope.settings;
         let model = ide_build::load_linked(
             &scope.root,
@@ -653,7 +658,13 @@ pub(crate) fn analyzed_dependencies(
             &settings.languages.java.maven,
             &settings.languages.java.gradle,
         );
-        graph.maven.extend(model.maven.into_iter().flat_map(|m| m.projects));
+        graph.maven.extend(
+            model
+                .maven
+                .into_iter()
+                .flat_map(|m| m.projects)
+                .map(|project| crate::plugins::MavenModule { project, scope: scope_index }),
+        );
         for build in &model.gradle {
             let reports =
                 ide_build::gradle_reports(&scope.root, &ide_build::gradle::cache_dir(&scope.cache, &build.dir), build);
@@ -661,6 +672,7 @@ pub(crate) fn analyzed_dependencies(
             for p in build.projects.iter().filter(|p| !p.build.as_deref().is_some_and(|b| b.ends_with(":buildSrc"))) {
                 graph.gradle.push(crate::plugins::GradleModule {
                     path: p.path.clone(),
+                    scope: scope_index,
                     dir: p.dir.clone(),
                     reports: reports.iter().filter(|r| r.project == p.path).cloned().collect(),
                 });

@@ -2,7 +2,9 @@
 //! list the plugin API passes (records can't nest), each module a root.
 
 use ide_build::{GradleDependency, GradleReport, MavenDependency, MavenProject, Omission};
+use ide_core::settings::Settings;
 use ide_plugin::{DependencyNode, DependencyStatus, HostError};
+use std::path::PathBuf;
 
 /// Most nodes one call returns.
 const MAX_NODES: usize = 100_000;
@@ -10,16 +12,41 @@ const MAX_NODES: usize = 100_000;
 /// What the IDE has resolved of a project's builds, without running a build tool.
 #[derive(Clone, Debug, Default)]
 pub struct BuildGraph {
-    /// Maven modules with their dependencies (with the transitive ones after a sync).
-    pub maven: Vec<MavenProject>,
+    /// Maven modules with the dependencies (with the transitive ones after a sync).
+    pub maven: Vec<MavenModule>,
+    /// The Gradle projects with the reports read for them.
     pub gradle: Vec<GradleModule>,
+    /// The workspace scopes the modules come from.
+    pub scopes: Vec<BuildScope>,
+}
+
+/// A workspace scope of the graph: a root with the settings of that root (its
+/// own Maven repository, its own Gradle home).
+#[derive(Clone, Debug, Default)]
+pub struct BuildScope {
+    /// The root of the scope, absolute.
+    pub root: PathBuf,
+    /// The settings of the scope.
+    pub settings: Settings,
+}
+
+/// A Maven module of the build model and the scope it belongs to.
+#[derive(Clone, Debug, Default)]
+pub struct MavenModule {
+    /// The module as the build model describes it; its directory is relative to
+    /// the root of its scope.
+    pub project: MavenProject,
+    /// The scope of the module (an index into [`BuildGraph::scopes`]).
+    pub scope: usize,
 }
 
 /// A Gradle project and the reports the Dependency Analyzer read for it.
 #[derive(Clone, Debug, Default)]
 pub struct GradleModule {
-    /// Gradle path (`:`, `:app`).
+    /// Gradle path (`:`, `:app`); unique inside its scope only.
     pub path: String,
+    /// The scope of the project (an index into [`BuildGraph::scopes`]).
+    pub scope: usize,
     /// Project-relative directory of the project.
     pub dir: String,
     /// One per configuration read.
@@ -30,18 +57,18 @@ pub struct GradleModule {
 pub fn dependency_nodes(graph: &BuildGraph, module: Option<&str>) -> Result<Vec<DependencyNode>, HostError> {
     let mut out = Nodes(Vec::new());
     let mut found = false;
-    for p in graph.maven.iter().filter(|p| module.is_none_or(|m| m == p.key())) {
+    for p in graph.maven.iter().filter(|m| module.is_none_or(|name| name == m.project.key())) {
         found = true;
         let root = out.push(DependencyNode {
-            group: p.group_id.clone(),
-            artifact: p.artifact_id.clone(),
-            version: p.version.clone(),
+            group: p.project.group_id.clone(),
+            artifact: p.project.artifact_id.clone(),
+            version: p.project.version.clone(),
             scope: String::new(),
             status: DependencyStatus::Resolved,
             requested_version: None,
             parent: None,
         })?;
-        out.maven(&p.dependencies, root)?;
+        out.maven(&p.project.dependencies, root)?;
     }
     for g in graph.gradle.iter().filter(|g| module.is_none_or(|m| m == g.path)) {
         found = true;
@@ -244,11 +271,12 @@ mod tests {
             ],
         };
         BuildGraph {
-            maven: vec![app],
+            maven: vec![MavenModule { project: app, scope: 0 }],
             gradle: vec![
-                GradleModule { path: ":web".into(), dir: "web".into(), reports: vec![report] },
-                GradleModule { path: ":".into(), dir: String::new(), reports: Vec::new() },
+                GradleModule { path: ":web".into(), scope: 0, dir: "web".into(), reports: vec![report] },
+                GradleModule { path: ":".into(), scope: 0, dir: String::new(), reports: Vec::new() },
             ],
+            scopes: Vec::new(),
         }
     }
 
@@ -323,7 +351,8 @@ mod tests {
             dependencies: vec![maven("g", "d", "1", "compile"); MAX_NODES],
             ..Default::default()
         };
-        let graph = BuildGraph { maven: vec![app], gradle: Vec::new() };
+        let graph =
+            BuildGraph { maven: vec![MavenModule { project: app, scope: 0 }], gradle: Vec::new(), scopes: Vec::new() };
         assert!(matches!(dependency_nodes(&graph, None), Err(HostError::Failed(_))));
     }
 

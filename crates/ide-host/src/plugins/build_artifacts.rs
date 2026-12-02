@@ -6,14 +6,17 @@
 //! packaged jars of the project's own modules. No build tool runs, and
 //! nothing outside the resolved jars is read.
 
-use super::build_graph::{BuildGraph, GradleModule};
-use ide_build::{GradleDependency, MavenDependency, MavenProject};
+use super::build_graph::{BuildGraph, MavenModule};
+use ide_build::{GradleDependency, MavenDependency};
+use ide_core::ipc_path::to_ipc;
 use ide_core::settings::Settings;
 use ide_plugin::{ArtifactEntry, BuildArtifact, HostError};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
+/// Most artifacts one call lists or reads.
+pub const MAX_ARTIFACTS: usize = 256;
 /// Most entries one call returns, whatever the caller asks for.
 const MAX_ENTRIES: usize = 10_000;
 /// Most bytes of one entry read as text; bigger entries are listed without text.
@@ -24,56 +27,78 @@ const MAX_TOTAL_TEXT_BYTES: u64 = 32 << 20;
 /// The binary jars the project at `root` resolved, as the IDE last resolved them:
 /// the dependencies of its Maven / Gradle model as they lie in the local
 /// repositories, and the packaged jars of the modules of its reactor.
+///
+/// Every module of the graph brings its own scope: the directory of a module is
+/// relative to the root of that scope, and the repository it is looked up in is
+/// the one of the settings of that scope. `root` and `settings` are the fallback
+/// for a module whose scope the graph does not name.
 pub fn resolve(root: &Path, graph: &BuildGraph, settings: &Settings) -> Result<Vec<BuildArtifact>, HostError> {
-    let repo = ide_sdk::apply::maven_local_repository(root, settings).or_else(ide_sdk::apply::default_maven_repository);
-    let gradle_home = ide_sdk::apply::setting_path(root, &settings.languages.java.gradle.user_home)
-        .or_else(ide_sdk::libraries::gradle_user_home);
-    let modules: BTreeMap<String, &MavenProject> = graph.maven.iter().map(|p| (p.key(), p)).collect();
     let mut jars: BTreeSet<PathBuf> = BTreeSet::new();
-    // The modules of the reactor the project depends on: their own packaged jar.
-    let mut reactor: BTreeSet<&str> = BTreeSet::new();
-    for project in &graph.maven {
-        for dep in maven_dependencies(&project.dependencies) {
+    // The modules of the reactor, per scope: two scopes may hold a module of the
+    // same name, and they are different modules.
+    let modules: BTreeMap<(usize, String), &MavenModule> =
+        graph.maven.iter().map(|m| ((m.scope, m.project.key()), m)).collect();
+    for module in &graph.maven {
+        let scope = scope_of(graph, module.scope, root, settings);
+        let repo = ide_sdk::apply::maven_local_repository(&scope.root, scope.settings)
+            .or_else(ide_sdk::apply::default_maven_repository);
+        for dep in maven_dependencies(&module.project.dependencies) {
             if !dep.resolved() || dep.kind == "pom" || matches!(dep.scope.as_str(), "import" | "system") {
                 continue;
             }
             let Some(version) = dep.version.as_deref().filter(|v| !v.is_empty() && !v.contains("${")) else {
                 continue;
             };
+            let classifier = classifier(dep);
             let key = format!("{}:{}", dep.group_id, dep.artifact_id);
-            if let Some(module) = modules.get(&key) {
-                reactor.insert(module.dir.as_str());
+            if let Some(reactor) = modules.get(&(module.scope, key)) {
+                // A module of the reactor: its own packaged jar, with the
+                // classifier the dependency asks for.
+                let preferred = jar_file_name(&dep.artifact_id, version, classifier);
+                let dir = scope.root.join(&reactor.project.dir);
+                jars.extend(packaged_jars(&dir.join("target"), Some(&preferred)));
                 continue;
             }
-            let Some(jar) = repo.as_deref().and_then(|r| {
-                ide_sdk::libraries::maven_binary_jar(r, &dep.group_id, &dep.artifact_id, version, classifier(dep))
-            }) else {
+            let jar = repo.as_deref().and_then(|r| {
+                ide_sdk::libraries::maven_binary_jar(r, &dep.group_id, &dep.artifact_id, version, classifier)
+            });
+            if let Some(jar) = jar {
+                jars.insert(jar);
                 continue;
-            };
-            jars.insert(jar);
+            }
+            // One module opened out of a reactor: its siblings are packaged in
+            // the reactor, but not necessarily installed in the repository.
+            if graph.maven.len() == 1 {
+                let preferred = jar_file_name(&dep.artifact_id, version, classifier);
+                jars.extend(sibling_jars(&scope.root.join(&module.project.dir), &preferred));
+            }
         }
-    }
-    for project in &graph.maven {
-        if !reactor.contains(project.dir.as_str()) {
-            continue;
-        }
-        let preferred = format!("{}-{}.jar", project.artifact_id, project.version);
-        jars.extend(packaged_jars(&root.join(&project.dir).join("target"), Some(preferred.as_str())));
     }
     // Gradle: the dependencies of the reports the Dependency Analyzer read.
-    let gradle_modules: BTreeMap<&str, &GradleModule> = graph.gradle.iter().map(|m| (m.path.as_str(), m)).collect();
-    let mut gradle_reactor: BTreeSet<&str> = BTreeSet::new();
     for module in &graph.gradle {
+        let scope = scope_of(graph, module.scope, root, settings);
+        let gradle_home = ide_sdk::apply::setting_path(&scope.root, &scope.settings.languages.java.gradle.user_home)
+            .or_else(ide_sdk::libraries::gradle_user_home);
+        let repo = ide_sdk::apply::maven_local_repository(&scope.root, scope.settings)
+            .or_else(ide_sdk::apply::default_maven_repository);
         for report in &module.reports {
             for dep in gradle_dependencies(&report.dependencies) {
-                if dep.project {
-                    // A module of the build: its own packaged jar, not the cache's.
-                    if let Some(project) = gradle_modules.get(dep.name.as_str()) {
-                        gradle_reactor.insert(project.dir.as_str());
-                    }
+                // A constraint is not on the classpath, and an unresolved
+                // dependency has no jar at all.
+                if dep.constraint || dep.unresolved {
                     continue;
                 }
-                if dep.unresolved || dep.constraint || dep.group.is_empty() {
+                if dep.project {
+                    // A module of the build: its own packaged jar. A substituted
+                    // project names the project that replaces it.
+                    let path = dep.selected.as_deref().unwrap_or(dep.name.as_str());
+                    let Some(project) = graph.gradle.iter().find(|g| g.scope == module.scope && g.path == path) else {
+                        continue;
+                    };
+                    jars.extend(packaged_jars(&scope.root.join(&project.dir).join("build/libs"), None));
+                    continue;
+                }
+                if dep.group.is_empty() {
                     continue;
                 }
                 let Some(version) = dep.selected.as_deref().or(dep.requested.as_deref()) else { continue };
@@ -90,19 +115,28 @@ pub fn resolve(root: &Path, graph: &BuildGraph, settings: &Settings) -> Result<V
             }
         }
     }
-    for module in &graph.gradle {
-        if !gradle_reactor.contains(module.dir.as_str()) {
-            continue;
-        }
-        jars.extend(packaged_jars(&root.join(&module.dir).join("build/libs"), None));
-    }
     let mut out: Vec<BuildArtifact> = Vec::new();
     for jar in jars {
         let Some(stamp) = stamp(&jar) else { continue };
-        out.push(BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp });
+        out.push(BuildArtifact { path: to_ipc(&jar), stamp });
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
+    out.truncate(MAX_ARTIFACTS);
     Ok(out)
+}
+
+/// The scope of a module: its own, else the one of the requested root.
+fn scope_of<'a>(graph: &'a BuildGraph, index: usize, root: &Path, settings: &'a Settings) -> Scope<'a> {
+    match graph.scopes.get(index) {
+        Some(scope) => Scope { root: scope.root.clone(), settings: &scope.settings },
+        None => Scope { root: root.to_path_buf(), settings },
+    }
+}
+
+/// The root and the settings of a scope.
+struct Scope<'a> {
+    root: PathBuf,
+    settings: &'a Settings,
 }
 
 /// The entries under the requested artifacts whose entry path matches `glob`,
@@ -115,6 +149,9 @@ pub fn entries(
     glob: &str,
     limit: usize,
 ) -> Result<Vec<ArtifactEntry>, HostError> {
+    if requested.len() > MAX_ARTIFACTS {
+        return Err(HostError::Invalid(format!("at most {MAX_ARTIFACTS} artifacts may be read at once")));
+    }
     let matcher = globset::GlobBuilder::new(glob)
         .literal_separator(true)
         .build()
@@ -210,16 +247,21 @@ fn usable_entry(path: &str) -> bool {
 
 /// The text of an entry, when it is UTF-8, small enough on its own, and still
 /// within the text budget of the call.
+///
+/// The size the archive reports is checked before the entry is read, so an
+/// exhausted budget costs nothing; only a text that was really decoded is
+/// charged to it.
 fn read_text(archive: &Path, entry: &str, size: u64, budget: &mut u64) -> Option<String> {
-    if size > MAX_TEXT_BYTES {
+    if size > MAX_TEXT_BYTES || size > *budget {
         return None;
     }
     let (bytes, _) = ide_vfs::read_archive_entry(archive, entry).ok()?;
     if bytes.len() as u64 > MAX_TEXT_BYTES || bytes.len() as u64 > *budget {
         return None;
     }
-    *budget -= bytes.len() as u64;
-    String::from_utf8(bytes).ok()
+    let text = String::from_utf8(bytes).ok()?;
+    *budget -= text.len() as u64;
+    Some(text)
 }
 
 /// The dependencies of a module and the transitive ones below them.
@@ -252,7 +294,8 @@ fn classifier(dep: &MavenDependency) -> Option<&str> {
     })
 }
 
-/// The jars of a build output folder: the preferred one, else all the binary jars.
+/// The jars of a build output folder: the preferred one, else every binary jar
+/// of the folder (a build may name its jar differently).
 fn packaged_jars(dir: &Path, preferred: Option<&str>) -> Vec<PathBuf> {
     let mut jars: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()
@@ -268,11 +311,35 @@ fn packaged_jars(dir: &Path, preferred: Option<&str>) -> Vec<PathBuf> {
         .collect();
     jars.sort();
     match preferred {
-        Some(name) => {
-            jars.iter().find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name)).cloned().into_iter().collect()
-        }
+        Some(name) => match jars.iter().find(|p| p.file_name().and_then(|n| n.to_str()) == Some(name)) {
+            Some(jar) => vec![jar.clone()],
+            None => jars,
+        },
         None => jars,
     }
+}
+
+/// `<artifact>-<version>[-<classifier>].jar`.
+fn jar_file_name(artifact: &str, version: &str, classifier: Option<&str>) -> String {
+    match classifier {
+        Some(classifier) => format!("{artifact}-{version}-{classifier}.jar"),
+        None => format!("{artifact}-{version}.jar"),
+    }
+}
+
+/// The packaged jar of a sibling of the only module of the graph: the reactor
+/// root holds the other modules of the build, whose jars may not be installed.
+fn sibling_jars(module_dir: &Path, preferred: &str) -> Vec<PathBuf> {
+    let Some(reactor) = module_dir.parent() else { return Vec::new() };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(reactor).ok().into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        out.extend(packaged_jars(&path.join("target"), Some(preferred)));
+    }
+    out
 }
 
 /// The freshness fingerprint of a jar: `<mtime-ms>:<len>`.
@@ -285,8 +352,9 @@ fn stamp(path: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::build_graph::{BuildScope, GradleModule};
     use super::*;
-    use ide_build::{GradleReport, Omission};
+    use ide_build::{GradleReport, MavenProject, Omission};
     use std::io::Write;
 
     /// The settings of a project with its own local repository and Gradle home.
@@ -295,6 +363,11 @@ mod tests {
         settings.languages.java.maven.local_repository = repo.to_string_lossy().into_owned();
         settings.languages.java.gradle.user_home = gradle_home.to_string_lossy().into_owned();
         settings
+    }
+
+    /// A scope of the graph: a root with the settings of that root.
+    fn scope(root: &Path, repo: &Path, gradle_home: &Path) -> BuildScope {
+        BuildScope { root: root.to_path_buf(), settings: settings(repo, gradle_home) }
     }
 
     /// An empty file at `path` (its parents are created).
@@ -312,6 +385,21 @@ mod tests {
             kind: "jar".into(),
             scope: "compile".into(),
             ..Default::default()
+        }
+    }
+
+    /// A Maven module of the reactor.
+    fn module(artifact: &str, version: &str, dir: &str, dependencies: Vec<MavenDependency>) -> MavenModule {
+        MavenModule {
+            project: MavenProject {
+                group_id: "com.example".into(),
+                artifact_id: artifact.into(),
+                version: version.into(),
+                dir: dir.into(),
+                dependencies,
+                ..Default::default()
+            },
+            scope: 0,
         }
     }
 
@@ -334,21 +422,8 @@ mod tests {
         mapper.classifier = Some("tests".into());
         let mut lib = dependency("lib", "1.0-SNAPSHOT");
         lib.children = vec![MavenDependency { omitted: Some(Omission::Conflict), ..dependency("omitted", "1.0") }];
-        let app = MavenProject {
-            group_id: "com.example".into(),
-            artifact_id: "app".into(),
-            version: "1.0".into(),
-            dir: String::new(),
-            dependencies: vec![mapper, dependency("mapper", "1.0"), lib, dependency("core", "1.0")],
-            ..Default::default()
-        };
-        let core = MavenProject {
-            group_id: "com.example".into(),
-            artifact_id: "core".into(),
-            version: "1.0".into(),
-            dir: "core".into(),
-            ..Default::default()
-        };
+        let app = module("app", "1.0", "", vec![mapper, dependency("mapper", "1.0"), lib, dependency("core", "1.0")]);
+        let core = module("core", "1.0", "core", Vec::new());
         let snakeyaml = GradleDependency {
             group: "org.yaml".into(),
             name: "snakeyaml".into(),
@@ -362,7 +437,8 @@ mod tests {
         };
         let graph = BuildGraph {
             maven: vec![app, core],
-            gradle: vec![GradleModule { path: ":web".into(), dir: "web".into(), reports: vec![report] }],
+            gradle: vec![GradleModule { path: ":web".into(), scope: 0, dir: "web".into(), reports: vec![report] }],
+            scopes: vec![scope(&root, &repo, &gradle_home)],
         };
         let settings = settings(&repo, &gradle_home);
         (tmp, root, repo, gradle_home, graph, settings)
@@ -385,11 +461,241 @@ mod tests {
     }
 
     #[test]
+    fn the_paths_of_the_artifacts_are_ipc_paths() {
+        let (_tmp, root, _repo, _gradle_home, graph, settings) = fixture();
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        let jar = root.join("core/target/core-1.0.jar");
+        assert!(artifacts.iter().any(|a| a.path == to_ipc(&jar)), "{:?}", artifacts);
+    }
+
+    #[test]
     fn a_dependency_the_project_never_resolved_is_not_listed() {
         let (_tmp, root, _repo, _gradle_home, mut graph, settings) = fixture();
-        graph.maven[0].dependencies.push(dependency("absent", "1.0"));
+        graph.maven[0].project.dependencies.push(dependency("absent", "1.0"));
         let artifacts = resolve(&root, &graph, &settings).unwrap();
         assert!(!artifacts.iter().any(|a| a.path.ends_with("absent-1.0.jar")));
+    }
+
+    #[test]
+    fn a_call_lists_at_most_256_artifacts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        let dependencies: Vec<MavenDependency> = (0..300)
+            .map(|i| {
+                file(&repo.join(format!("com/example/dep{i}/1.0/dep{i}-1.0.jar")));
+                dependency(&format!("dep{i}"), "1.0")
+            })
+            .collect();
+        let graph = BuildGraph {
+            maven: vec![module("app", "1.0", "", dependencies)],
+            gradle: Vec::new(),
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        assert_eq!(artifacts.len(), MAX_ARTIFACTS);
+    }
+
+    #[test]
+    fn more_than_256_artifacts_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let allowed: Vec<BuildArtifact> = (0..MAX_ARTIFACTS + 1)
+            .map(|i| BuildArtifact { path: to_ipc(&tmp.path().join(format!("a{i}.jar"))), stamp: "1:2".into() })
+            .collect();
+        let requested: Vec<String> = allowed.iter().map(|a| a.path.clone()).collect();
+
+        let error = entries(tmp.path(), &allowed, &requested, "**/*.xml", 10).unwrap_err();
+        assert!(matches!(error, HostError::Invalid(_)), "{error:?}");
+    }
+
+    #[test]
+    fn a_reactor_dependency_keeps_its_classifier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        file(&root.join("core/target/core-1.0.jar"));
+        file(&root.join("core/target/core-1.0-tests.jar"));
+        let mut tests = dependency("core", "1.0");
+        tests.classifier = Some("tests".into());
+        let graph = BuildGraph {
+            maven: vec![module("app", "1.0", "", vec![tests]), module("core", "1.0", "core", Vec::new())],
+            gradle: Vec::new(),
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        let paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("core-1.0-tests.jar")), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("core-1.0.jar")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_build_that_names_its_jar_differently_is_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        file(&root.join("other/target/other-custom.jar"));
+        file(&root.join("other/target/other-1.0-sources.jar"));
+        let graph = BuildGraph {
+            maven: vec![
+                module("app", "1.0", "app", vec![dependency("other", "1.0")]),
+                module("other", "1.0", "other", Vec::new()),
+            ],
+            gradle: Vec::new(),
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        let paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("other-custom.jar")), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("-sources.jar")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_sibling_of_the_only_module_is_found_when_it_is_packaged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        // The sibling is packaged, but not installed in the repository.
+        file(&root.join("sibling/target/sibling-1.0.jar"));
+        let graph = BuildGraph {
+            maven: vec![module("app", "1.0", "app", vec![dependency("sibling", "1.0")])],
+            gradle: Vec::new(),
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        let paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("sibling-1.0.jar")), "{paths:?}");
+    }
+
+    #[test]
+    fn a_substituted_gradle_project_resolves_to_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        file(&root.join("core/build/libs/core-1.0.jar"));
+        file(&root.join("lib/build/libs/lib-1.0.jar"));
+        // `project :lib` is substituted by `project :core`.
+        let substituted = GradleDependency {
+            project: true,
+            name: ":lib".into(),
+            selected: Some(":core".into()),
+            ..Default::default()
+        };
+        let report = GradleReport {
+            project: ":app".into(),
+            configuration: "runtimeClasspath".into(),
+            dependencies: vec![substituted],
+        };
+        let graph = BuildGraph {
+            maven: Vec::new(),
+            gradle: vec![
+                GradleModule { path: ":app".into(), scope: 0, dir: "app".into(), reports: vec![report] },
+                GradleModule { path: ":core".into(), scope: 0, dir: "core".into(), reports: Vec::new() },
+                GradleModule { path: ":lib".into(), scope: 0, dir: "lib".into(), reports: Vec::new() },
+            ],
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        let paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
+        assert!(paths.iter().any(|p| p.ends_with("core-1.0.jar")), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.ends_with("lib-1.0.jar")), "{paths:?}");
+    }
+
+    #[test]
+    fn an_unresolved_gradle_project_has_no_jar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let repo = tmp.path().join("repo");
+        let gradle_home = tmp.path().join("gradle");
+        file(&root.join("core/build/libs/core-1.0.jar"));
+        let failed = GradleDependency { project: true, name: ":core".into(), unresolved: true, ..Default::default() };
+        let report = GradleReport {
+            project: ":app".into(),
+            configuration: "runtimeClasspath".into(),
+            dependencies: vec![failed],
+        };
+        let graph = BuildGraph {
+            maven: Vec::new(),
+            gradle: vec![
+                GradleModule { path: ":app".into(), scope: 0, dir: "app".into(), reports: vec![report] },
+                GradleModule { path: ":core".into(), scope: 0, dir: "core".into(), reports: Vec::new() },
+            ],
+            scopes: vec![scope(&root, &repo, &gradle_home)],
+        };
+        let settings = settings(&repo, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        assert!(artifacts.is_empty(), "{artifacts:?}");
+    }
+
+    #[test]
+    fn every_scope_keeps_its_own_root_and_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let member = tmp.path().join("member");
+        let repo0 = tmp.path().join("repo0");
+        let repo1 = tmp.path().join("repo1");
+        let gradle_home = tmp.path().join("gradle");
+        // The group root resolves its dependency in its own repository.
+        file(&repo0.join("com/example/lib/1.0/lib-1.0.jar"));
+        // The member resolves its dependency in its own repository.
+        file(&repo1.join("com/example/other/1.0/other-1.0.jar"));
+        // The reactor of the member holds its module.
+        file(&member.join("core/target/core-1.0.jar"));
+        // Two Gradle projects of the same path, one per scope.
+        file(&root.join("c0/build/libs/core0-1.0.jar"));
+        file(&member.join("c1/build/libs/core1-1.0.jar"));
+
+        let project = GradleDependency { project: true, name: ":core".into(), ..Default::default() };
+        let report = || GradleReport {
+            project: ":app".into(),
+            configuration: "runtimeClasspath".into(),
+            dependencies: vec![project.clone()],
+        };
+        let mut svc = module("svc", "1.0", "svc", vec![dependency("other", "1.0"), dependency("core", "1.0")]);
+        svc.scope = 1;
+        let mut core = module("core", "1.0", "core", Vec::new());
+        core.scope = 1;
+        let graph = BuildGraph {
+            maven: vec![module("app", "1.0", "", vec![dependency("lib", "1.0")]), svc, core],
+            gradle: vec![
+                GradleModule { path: ":app".into(), scope: 0, dir: "gapp".into(), reports: vec![report()] },
+                GradleModule { path: ":core".into(), scope: 0, dir: "c0".into(), reports: Vec::new() },
+                GradleModule { path: ":app".into(), scope: 1, dir: "gapp".into(), reports: vec![report()] },
+                GradleModule { path: ":core".into(), scope: 1, dir: "c1".into(), reports: Vec::new() },
+            ],
+            scopes: vec![scope(&root, &repo0, &gradle_home), scope(&member, &repo1, &gradle_home)],
+        };
+        let settings = settings(&repo0, &gradle_home);
+
+        let artifacts = resolve(&root, &graph, &settings).unwrap();
+        let paths: Vec<&str> = artifacts.iter().map(|a| a.path.as_str()).collect();
+        // The dependency of the group root, in the repository of the group root.
+        assert!(paths.iter().any(|p| p.ends_with("lib-1.0.jar")), "{paths:?}");
+        // The dependency of the member, in the repository of the member.
+        assert!(paths.iter().any(|p| p.ends_with("other-1.0.jar")), "{paths:?}");
+        // The reactor of the member, below the root of the member.
+        assert!(
+            paths.iter().any(|p| p.ends_with("core-1.0.jar") && p.starts_with(member.to_str().unwrap())),
+            "{paths:?}"
+        );
+        // The Gradle project of the same path, in the scope of its own.
+        assert!(paths.iter().any(|p| p.ends_with("core0-1.0.jar")), "{paths:?}");
+        assert!(paths.iter().any(|p| p.ends_with("core1-1.0.jar")), "{paths:?}");
     }
 
     #[test]
@@ -407,9 +713,9 @@ mod tests {
             zip.write_all(bytes).unwrap();
         }
         zip.finish().unwrap();
-        let allowed = vec![BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp: "1:2".into() }];
+        let allowed = vec![BuildArtifact { path: to_ipc(&jar), stamp: "1:2".into() }];
 
-        let found = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 100).unwrap();
+        let found = entries(tmp.path(), &allowed, &[to_ipc(&jar)], "**/*.xml", 100).unwrap();
         let paths: Vec<&str> = found.iter().map(|e| e.entry_path.as_str()).collect();
         assert!(paths.contains(&"com/acme/UserMapper.xml"), "{paths:?}");
         // No entry path leaves the archive.
@@ -419,7 +725,7 @@ mod tests {
         assert_eq!(xml.artifact_path, allowed[0].path);
 
         // A binary entry has no text.
-        let classes = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.class", 100).unwrap();
+        let classes = entries(tmp.path(), &allowed, &[to_ipc(&jar)], "**/*.class", 100).unwrap();
         assert_eq!(classes.len(), 1);
         assert_eq!(classes[0].text, None);
     }
@@ -429,9 +735,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let jar = tmp.path().join("mapper.jar");
         std::fs::write(&jar, b"").unwrap();
-        let allowed = vec![BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp: "1:2".into() }];
+        let allowed = vec![BuildArtifact { path: to_ipc(&jar), stamp: "1:2".into() }];
 
-        let other = tmp.path().join("other.jar").to_string_lossy().into_owned();
+        let other = to_ipc(&tmp.path().join("other.jar"));
         let error = entries(tmp.path(), &allowed, &[other], "**/*.xml", 100).unwrap_err();
         assert!(matches!(error, HostError::Invalid(_)), "{error:?}");
     }
@@ -447,13 +753,11 @@ mod tests {
             zip.write_all(b"<mapper/>").unwrap();
         }
         zip.finish().unwrap();
-        let allowed = vec![BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp: "1:2".into() }];
+        let allowed = vec![BuildArtifact { path: to_ipc(&jar), stamp: "1:2".into() }];
 
-        let found = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 1).unwrap();
+        let found = entries(tmp.path(), &allowed, &[to_ipc(&jar)], "**/*.xml", 1).unwrap();
         assert_eq!(found.len(), 1);
-        assert!(
-            entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 0).unwrap().is_empty()
-        );
+        assert!(entries(tmp.path(), &allowed, &[to_ipc(&jar)], "**/*.xml", 0).unwrap().is_empty());
     }
 
     /// A jar whose entries are `count` XML files of `size` bytes each.
@@ -474,9 +778,9 @@ mod tests {
         let jar = tmp.path().join("mapper.jar");
         // One byte more than the 16 MiB one entry may carry.
         jar_of_xml(&jar, 1, (16 << 20) + 1);
-        let allowed = vec![BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp: "1:2".into() }];
+        let allowed = vec![BuildArtifact { path: to_ipc(&jar), stamp: "1:2".into() }];
 
-        let found = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 10).unwrap();
+        let found = entries(tmp.path(), &allowed, &[to_ipc(&jar)], "**/*.xml", 10).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].text, None);
     }
@@ -488,9 +792,9 @@ mod tests {
         // Three entries of 12 MiB: the first two fit in the 32 MiB of the call,
         // the third does not.
         jar_of_xml(&jar, 3, 12 << 20);
-        let allowed = vec![BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp: "1:2".into() }];
+        let allowed = vec![BuildArtifact { path: to_ipc(&jar), stamp: "1:2".into() }];
 
-        let found = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 10).unwrap();
+        let found = entries(tmp.path(), &allowed, &[to_ipc(&jar)], "**/*.xml", 10).unwrap();
         assert_eq!(found.len(), 3);
         assert!(found[0].text.is_some());
         assert!(found[1].text.is_some());
@@ -500,16 +804,41 @@ mod tests {
     }
 
     #[test]
+    fn a_binary_entry_does_not_spend_the_text_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jar = tmp.path().join("mapper.jar");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        // Two binary entries of 12 MiB, then a text entry of 12 MiB: the text
+        // entry still fits in the 32 MiB of the call, the binary ones spend
+        // nothing.
+        zip.start_file("a.bin", options).unwrap();
+        zip.write_all(&vec![0xff; 12 << 20]).unwrap();
+        zip.start_file("b.bin", options).unwrap();
+        zip.write_all(&vec![0xff; 12 << 20]).unwrap();
+        zip.start_file("c.xml", options).unwrap();
+        zip.write_all(&vec![b'a'; 12 << 20]).unwrap();
+        zip.finish().unwrap();
+        let allowed = vec![BuildArtifact { path: to_ipc(&jar), stamp: "1:2".into() }];
+
+        let found = entries(tmp.path(), &allowed, &[to_ipc(&jar)], "**/*", 10).unwrap();
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].text, None);
+        assert_eq!(found[1].text, None);
+        assert_eq!(found[2].text.as_ref().map(|t| t.len()), Some(12 << 20));
+    }
+
+    #[test]
     fn a_call_returns_at_most_ten_thousand_entries() {
         let tmp = tempfile::tempdir().unwrap();
         let jar = tmp.path().join("mapper.jar");
         jar_of_xml(&jar, 10_001, 0);
-        let allowed = vec![BuildArtifact { path: jar.to_string_lossy().into_owned(), stamp: "1:2".into() }];
+        let allowed = vec![BuildArtifact { path: to_ipc(&jar), stamp: "1:2".into() }];
 
-        let found = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 20_000).unwrap();
+        let found = entries(tmp.path(), &allowed, &[to_ipc(&jar)], "**/*.xml", 20_000).unwrap();
         assert_eq!(found.len(), 10_000);
         // A smaller limit of the caller still wins.
-        let fewer = entries(tmp.path(), &allowed, &[jar.to_string_lossy().into_owned()], "**/*.xml", 5).unwrap();
+        let fewer = entries(tmp.path(), &allowed, &[to_ipc(&jar)], "**/*.xml", 5).unwrap();
         assert_eq!(fewer.len(), 5);
     }
 }

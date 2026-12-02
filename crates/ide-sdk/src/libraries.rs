@@ -784,6 +784,12 @@ fn valid_parts(parts: &[&str]) -> bool {
     parts.iter().all(|p| !p.is_empty() && !p.contains(['/', '\\', '$', ':']) && !p.split('.').any(str::is_empty))
 }
 
+/// A classifier is one safe part of a file name, and not one of the reserved
+/// attachments (the sources and the javadoc of the jar).
+fn valid_classifier(classifier: &str) -> bool {
+    valid_parts(&[classifier]) && !matches!(classifier, "sources" | "javadoc")
+}
+
 /// `<artifact>-<version>[-<classifier>].jar`.
 fn jar_name(artifact: &str, version: &str, classifier: Option<&str>) -> String {
     match classifier {
@@ -806,6 +812,11 @@ pub fn maven_binary_jar(
     if !valid_parts(&[group, artifact, version]) {
         return None;
     }
+    // The classifier becomes a part of the path: it must not leave the version
+    // directory, and it must not name one of the reserved attachments.
+    if classifier.is_some_and(|c| !valid_classifier(c)) {
+        return None;
+    }
     let dir = repo.join(group.replace('.', "/")).join(artifact).join(version);
     let exact = dir.join(jar_name(artifact, version, classifier));
     if exact.is_file() {
@@ -813,7 +824,7 @@ pub fn maven_binary_jar(
     }
     // A SNAPSHOT fetched from a repository: its file name carries a timestamp.
     let base = version.strip_suffix("-SNAPSHOT")?;
-    newest_jar(&dir, &format!("{artifact}-{base}-"), classifier)
+    newest_snapshot_jar(&dir, artifact, base, classifier)
 }
 
 /// The binary jar of a Gradle dependency in the Gradle cache:
@@ -828,6 +839,9 @@ pub fn gradle_binary_jar(
     if !valid_parts(&[group, artifact, version]) {
         return None;
     }
+    if classifier.is_some_and(|c| !valid_classifier(c)) {
+        return None;
+    }
     let dir = home.join("caches/modules-2/files-2.1").join(group).join(artifact).join(version);
     let name = jar_name(artifact, version, classifier);
     let mut hashes: Vec<PathBuf> = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).collect();
@@ -835,20 +849,19 @@ pub fn gradle_binary_jar(
     hashes.iter().map(|h| h.join(&name)).find(|p| p.is_file())
 }
 
-/// The newest jar of `dir` whose name starts with `prefix`; sources and javadoc
-/// jars are skipped.
-fn newest_jar(dir: &Path, prefix: &str, classifier: Option<&str>) -> Option<PathBuf> {
+/// The newest timestamped snapshot of `artifact` in `dir`: a snapshot fetched
+/// from a repository is named `<artifact>-<base>-<timestamp>-<build>[-<classifier>].jar`.
+fn newest_snapshot_jar(dir: &Path, artifact: &str, base: &str, classifier: Option<&str>) -> Option<PathBuf> {
+    let prefix = format!("{artifact}-{base}-");
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if !name.starts_with(prefix) || !name.ends_with(".jar") {
+        if !name.starts_with(&prefix) || !name.ends_with(".jar") {
             continue;
         }
-        if name.ends_with("-sources.jar") || name.ends_with("-javadoc.jar") {
-            continue;
-        }
-        if classifier.is_some_and(|c| !name.ends_with(&format!("-{c}.jar"))) {
+        let rest = &name[prefix.len()..name.len() - ".jar".len()];
+        if !is_snapshot_name(rest, classifier) {
             continue;
         }
         let Ok(modified) = entry.metadata().and_then(|m| m.modified()) else { continue };
@@ -857,6 +870,28 @@ fn newest_jar(dir: &Path, prefix: &str, classifier: Option<&str>) -> Option<Path
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// `<timestamp>-<build>`, with the classifier of the jar when it asks for one:
+/// the name a snapshot fetched from a repository carries.
+fn is_snapshot_name(rest: &str, classifier: Option<&str>) -> bool {
+    let mut parts = rest.split('-');
+    let Some(timestamp) = parts.next() else { return false };
+    let Some(build) = parts.next() else { return false };
+    if !is_timestamp(timestamp) || build.is_empty() || !build.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    match classifier {
+        Some(classifier) => parts.next() == Some(classifier) && parts.next().is_none(),
+        None => parts.next().is_none(),
+    }
+}
+
+/// `20240101.120000`: a date and a time.
+fn is_timestamp(text: &str) -> bool {
+    let Some((date, time)) = text.split_once('.') else { return false };
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    digits(date) && digits(time)
 }
 
 /// `<repo>/<group as path>/<artifact>/<version>/<artifact>-<version>(-sources).jar`.
@@ -1809,5 +1844,68 @@ mod zig_tests {
             packages.roots[0].path.to_string_lossy(),
             format!("{}!/{hash}", cache.join("p").join(format!("{hash}.tar.gz")).display())
         );
+    }
+}
+
+#[cfg(test)]
+mod maven_tests {
+    use super::*;
+
+    /// An empty file at `path`, modified at `seconds` after the epoch.
+    fn file(path: &Path, seconds: u64) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"").unwrap();
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+        std::fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn a_classifier_cannot_leave_the_version_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        // The jar a classifier with `..` would point at, outside the version.
+        file(&repo.join("com/example/lib/1.0/evil.jar"), 1);
+        file(&repo.join("com/example/evil.jar"), 2);
+
+        assert!(maven_binary_jar(repo, "com.example", "lib", "1.0", Some("../evil")).is_none());
+        assert!(maven_binary_jar(repo, "com.example", "lib", "1.0", Some("..")).is_none());
+        assert!(maven_binary_jar(repo, "com.example", "lib", "1.0", Some("a/b")).is_none());
+    }
+
+    #[test]
+    fn the_reserved_attachments_are_not_binary_jars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        file(&repo.join("com/example/lib/1.0/lib-1.0-sources.jar"), 1);
+        file(&repo.join("com/example/lib/1.0/lib-1.0-javadoc.jar"), 1);
+
+        assert!(maven_binary_jar(repo, "com.example", "lib", "1.0", Some("sources")).is_none());
+        assert!(maven_binary_jar(repo, "com.example", "lib", "1.0", Some("javadoc")).is_none());
+    }
+
+    #[test]
+    fn the_timestamped_snapshot_of_the_jar_is_picked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let dir = repo.join("com/example/lib/1.0-SNAPSHOT");
+        file(&dir.join("lib-1.0-20240101.120000-1.jar"), 1);
+        file(&dir.join("lib-1.0-20240101.130000-2.jar"), 2);
+        // Newer, but the jar of a classifier: not the one that was asked for.
+        file(&dir.join("lib-1.0-20240101.140000-3-tests.jar"), 3);
+
+        let jar = maven_binary_jar(repo, "com.example", "lib", "1.0-SNAPSHOT", None).unwrap();
+        assert!(jar.ends_with("lib-1.0-20240101.130000-2.jar"), "{}", jar.display());
+    }
+
+    #[test]
+    fn the_timestamped_snapshot_of_a_classifier_is_picked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let dir = repo.join("com/example/lib/1.0-SNAPSHOT");
+        file(&dir.join("lib-1.0-20240101.120000-1.jar"), 1);
+        file(&dir.join("lib-1.0-20240101.130000-2-tests.jar"), 2);
+
+        let jar = maven_binary_jar(repo, "com.example", "lib", "1.0-SNAPSHOT", Some("tests")).unwrap();
+        assert!(jar.ends_with("lib-1.0-20240101.130000-2-tests.jar"), "{}", jar.display());
     }
 }
