@@ -1607,6 +1607,44 @@ impl build::Host for StoreData {
             })
             .map_err(to_wit))
     }
+
+    fn search_classpath_text(
+        &mut self,
+        project: Resource<ProjectRes>,
+        query: workspace::TextQuery,
+        limit: u32,
+    ) -> Fallible<workspace::TextSearch> {
+        if let Err(e) = self.require(Capability::BuildRead) {
+            return Ok(Err(e));
+        }
+        let root = self.table.get(&project)?.root.clone();
+        let query = crate::TextQuery {
+            pattern: query.pattern,
+            regex: query.regex,
+            case_sensitive: query.case_sensitive,
+            whole_word: query.whole_word,
+            include: query.include,
+            exclude: query.exclude,
+        };
+        Ok(self
+            .host
+            .search_classpath_text(&root, query, limit.min(10_000))
+            .map(|s| workspace::TextSearch {
+                limit_hit: s.limit_hit,
+                matches: s
+                    .matches
+                    .into_iter()
+                    .map(|m| workspace::TextMatch {
+                        location: wit::Location {
+                            path: to_ipc(&m.location.path),
+                            range: range_to_wit(&m.location.range),
+                        },
+                        line: m.line,
+                    })
+                    .collect(),
+            })
+            .map_err(to_wit))
+    }
 }
 
 impl commit::Host for StoreData {

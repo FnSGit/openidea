@@ -138,6 +138,16 @@ pub trait HostApi: Send + Sync {
     ) -> Result<Vec<crate::ArtifactEntry>, HostError> {
         Ok(Vec::new())
     }
+    /// Searches the host's completed background index of the XML entries of
+    /// this project's resolved dependency jars (API 1.20). Never waits for a scan.
+    fn search_classpath_text(
+        &self,
+        _root: &Path,
+        _query: crate::TextQuery,
+        _limit: u32,
+    ) -> Result<crate::TextSearch, HostError> {
+        Ok(crate::TextSearch::default())
+    }
     /// Stdio argv only; no URL or bearer token.
     fn mcp_stdio_command(&self, client: &str) -> Option<Vec<String>>;
     /// What other plugins contributed to `point`, as (plugin id, JSON). Only the

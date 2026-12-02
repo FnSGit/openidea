@@ -756,6 +756,8 @@ pub(super) struct Shared {
     pub workspace: RwLock<Option<Arc<dyn PluginWorkspace>>>,
     /// `<plugins>/.data`: one directory per plugin id.
     pub data_dir: PathBuf,
+    /// Native background index of resolved dependency jars and their XML text.
+    pub library_index: super::library_index::LibraryIndexer,
     tasks: Mutex<HashMap<u64, TaskEntry>>,
     next_task: AtomicU64,
     /// (plugin, handle id) → the processes it started and has not released.
@@ -853,6 +855,7 @@ impl Shared {
     pub fn new(
         sink: Arc<dyn PluginEventSink>,
         data_dir: PathBuf,
+        library_index: super::library_index::LibraryIndexer,
         pins: Arc<RwLock<HashMap<(String, String), ProgramPin>>>,
         ui: Arc<ide_extension::UiStore>,
         ledger: Arc<Mutex<Ledger>>,
@@ -871,6 +874,7 @@ impl Shared {
             project_pins: Arc::default(),
             event_editors: RwLock::default(),
             data_dir,
+            library_index,
             tasks: Mutex::default(),
             next_task: AtomicU64::new(1),
             processes: Mutex::default(),
@@ -2859,6 +2863,20 @@ impl HostApi for PluginApi {
         super::build_graph::dependency_nodes(&workspace.build_graph(root)?, module)
     }
 
+    fn search_classpath_text(
+        &self,
+        root: &Path,
+        query: ide_plugin::TextQuery,
+        limit: u32,
+    ) -> Result<ide_plugin::TextSearch, HostError> {
+        self.require_api("`build`", 20)?;
+        let workspace = self.shared.workspace().ok_or_else(|| HostError::NotFound("no project is open".into()))?;
+        if !workspace.trusted(root) {
+            return Err(HostError::Denied("project is not trusted".into()));
+        }
+        Ok(self.shared.library_index.search_classpath_text(root, &query, limit))
+    }
+
     fn build_artifacts(&self, root: &Path) -> Result<Vec<ide_plugin::BuildArtifact>, HostError> {
         self.require_api("`build`", 20)?;
         let workspace = self.shared.workspace().ok_or_else(|| HostError::NotFound("no project is open".into()))?;
@@ -4317,6 +4335,7 @@ mod tests {
         let shared = Shared::new(
             sink,
             dir.join(".data"),
+            crate::plugins::library_index::LibraryIndexer::new(dir.join(".cache").join("library-index")),
             pins,
             ide_extension::UiStore::new(),
             Arc::default(),
@@ -5545,6 +5564,7 @@ mod workbench_tests {
         let shared = Shared::new(
             Arc::new(|_: Option<&str>, _: PluginEvent| {}),
             root.join(".data"),
+            crate::plugins::library_index::LibraryIndexer::new(root.join(".cache").join("library-index")),
             Arc::default(),
             ide_extension::UiStore::new(),
             Arc::default(),

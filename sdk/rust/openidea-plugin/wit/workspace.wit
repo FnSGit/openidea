@@ -262,7 +262,7 @@ interface vcs {
 /// has it (API 1.10). Read-only: no call runs a build tool.
 interface build {
     use types.{error};
-    use workspace.{project};
+    use workspace.{project, text-query, text-search};
 
     /// How an occurrence of a dependency was resolved.
     enum dependency-status {
@@ -355,4 +355,14 @@ interface build {
         glob: string,
         limit: u32
     ) -> result<list<artifact-entry>, error>;
+
+    /// Finds `query` in the XML text of the project's resolved dependency jars,
+    /// searching only the host's completed background index (API 1.20). It
+    /// never starts or waits for a scan: results are empty until one finishes.
+    /// Trusted projects only; requires `build.read`.
+    search-classpath-text: func(
+        project: borrow<project>,
+        query: text-query,
+        limit: u32
+    ) -> result<text-search, error>;
 }

@@ -45,6 +45,7 @@ pub mod intellij;
 mod ipc;
 mod java_agents;
 pub mod language_features;
+pub mod library_index;
 mod market;
 mod mcp;
 pub mod navigation;
@@ -506,6 +507,7 @@ impl PluginHost {
         let shared = api::Shared::new(
             sink.clone(),
             plugins_dir.join(".data"),
+            library_index::LibraryIndexer::new(plugins_dir.join(".cache").join("library-index")),
             pins.clone(),
             ui.clone(),
             ledger.clone(),
@@ -770,6 +772,16 @@ impl PluginHost {
             self.unload(&id);
         }
         self.changed();
+    }
+
+    /// Schedules a background scan of the XML entries in the project's resolved jars.
+    pub fn refresh_library_index(&self, root: &Path) {
+        let Some(workspace) = self.shared.workspace() else { return };
+        if !workspace.trusted(root) {
+            return;
+        }
+        let Ok(artifacts) = workspace.build_artifacts(root) else { return };
+        let _ = self.shared.library_index.refresh_artifacts(root, &artifacts);
     }
 
     /// Loads new project plugins from `<root>/.openidea/plugins/` (trusted

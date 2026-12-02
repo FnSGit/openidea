@@ -999,6 +999,25 @@ mod imp {
             })
             .map_err(error)
     }
+    pub fn search_classpath_text(project: &ProjectRes, q: &TextQuery, limit: u32) -> Result<TextSearch, Error> {
+        let q = wit::workspace::TextQuery {
+            pattern: q.pattern.clone(),
+            regex: q.regex,
+            case_sensitive: q.case_sensitive,
+            whole_word: q.whole_word,
+            include: q.include.clone(),
+            exclude: q.exclude.clone(),
+        };
+        wit::build::search_classpath_text(project, &q, limit)
+            .map(|s| TextSearch {
+                limit_hit: s.limit_hit,
+                matches: s.matches.into_iter().map(|m| TextMatch {
+                    location: Location { path: m.location.path, range: range_in(m.location.range) },
+                    line: m.line,
+                }).collect(),
+            })
+            .map_err(error)
+    }
     pub fn build_artifacts(project: &ProjectRes) -> Result<Vec<BuildArtifact>, Error> {
         wit::build::artifacts(project)
             .map(|artifacts| artifacts.into_iter().map(|a| BuildArtifact { path: a.path, stamp: a.stamp }).collect())
@@ -1370,6 +1389,12 @@ impl Project {
         limit: u32,
     ) -> Result<Vec<ArtifactEntry>, Error> {
         imp::build_artifact_entries(&self.inner, artifacts, glob, limit)
+    }
+
+    /// Searches the host's completed background index of XML text in the
+    /// project's resolved dependency jars (API 1.20). Requires `build.read`.
+    pub fn search_classpath_text(&self, query: &TextQuery, limit: u32) -> Result<TextSearch, Error> {
+        imp::search_classpath_text(&self.inner, query, limit)
     }
 
     /// Find in Files with unsaved text, project excludes, cancellation and a 10,000 match cap.

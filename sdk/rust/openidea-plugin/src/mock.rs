@@ -39,6 +39,7 @@ pub struct MockTask {
 type CommandHandler = dyn Fn(Option<&str>) -> Result<Option<String>, Error>;
 
 type SearchHandler = Box<dyn Fn(&TextQuery, u32) -> Result<TextSearch, Error>>;
+type ClasspathSearchHandler = Box<dyn Fn(&TextQuery, u32) -> Result<TextSearch, Error>>;
 
 type NetHandler = Box<dyn Fn(&HttpRequest) -> Result<HttpResponse, Error>>;
 type ProcessHandler = Box<dyn Fn(&[String], Option<&str>) -> Result<ProcessOutput, Error>>;
@@ -164,6 +165,7 @@ struct State {
     command_depth: usize,
     owned_commands: BTreeSet<String>,
     search: Option<SearchHandler>,
+    classpath_search: Option<ClasspathSearchHandler>,
     commits: Vec<CommitInfo>,
     build_graph: Vec<DependencyNode>,
     build_artifacts: Vec<BuildArtifact>,
@@ -324,6 +326,10 @@ impl MockHost {
     /// Supplies search responses without duplicating the IDE search engine.
     pub fn on_search(&self, handler: impl Fn(&TextQuery, u32) -> Result<TextSearch, Error> + 'static) {
         self.state.borrow_mut().search = Some(Box::new(handler));
+    }
+    /// Supplies classpath text-search responses for `Project::search_classpath_text`.
+    pub fn on_classpath_search(&self, handler: impl Fn(&TextQuery, u32) -> Result<TextSearch, Error> + 'static) {
+        self.state.borrow_mut().classpath_search = Some(Box::new(handler));
     }
     /// Supplies read-only repository data.
     pub fn set_vcs_reads(&self, commits: Vec<CommitInfo>, path: &str, blame: Vec<BlameLine>, patch: Option<String>) {
@@ -2889,6 +2895,23 @@ pub mod current {
                 }
                 _ => Ok(out),
             }
+        })
+    }
+    pub fn search_classpath_text(_: &ProjectRes, query: &TextQuery, limit: u32) -> Result<TextSearch, Error> {
+        with(|s| {
+            require(s, "build.read")?;
+            if s.restricted {
+                return Err(Error::Denied("project is not trusted".into()));
+            }
+            if limit == 0 {
+                return Ok(TextSearch::default());
+            }
+            let mut result = match &s.classpath_search {
+                Some(f) => f(query, limit.min(10_000))?,
+                None => TextSearch::default(),
+            };
+            result.matches.truncate(limit.min(10_000) as usize);
+            Ok(result)
         })
     }
     /// The project's resolved binary dependency jars.

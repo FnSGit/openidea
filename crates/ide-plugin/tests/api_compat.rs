@@ -83,6 +83,13 @@ fn api_120_adds_the_artifact_access_of_the_build_interface() {
         assert!(workspace.contains(declaration), "wit/workspace.wit does not declare `{declaration}`");
     }
 }
+/// API 1.20 adds text search over the XML entries of resolved dependency jars.
+#[test]
+fn api_121_adds_classpath_text_search_to_the_build_interface() {
+    assert_eq!(API_VERSION, "1.20");
+    let workspace = std::fs::read_to_string(repo().join("wit/workspace.wit")).unwrap();
+    assert!(workspace.contains("search-classpath-text: func"), "wit/workspace.wit has no classpath text search");
+}
 
 /// The SDK ships its own copy of `wit/` (it builds outside this repository);
 /// it must be the API this host implements.
