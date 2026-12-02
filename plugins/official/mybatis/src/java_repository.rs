@@ -373,13 +373,15 @@ fn call_paren(toks: &[Tok], header: &[usize]) -> Option<usize> {
     None
 }
 
-/// A declared variable: its type, its name and — for a variable initialized
-/// with a string literal — that literal's value.
+/// A declared variable: its type, its name, whether it is `final` and — for a
+/// variable initialized with a string literal — that literal's value.
 #[derive(Clone)]
 struct Var {
     ty: String,
     name: String,
     value: Option<String>,
+    /// Whether the variable is `final`: only a final variable keeps its value.
+    is_final: bool,
 }
 
 /// The variables a member's header declares.
@@ -405,6 +407,7 @@ fn declarators(toks: &[Tok], header: &[usize]) -> Vec<Var> {
 
 /// The variable a declaration group declares.
 fn declarator(toks: &[Tok], group: &[usize]) -> Option<Var> {
+    let is_final = group.iter().any(|&i| toks[i].kind == Kind::Ident && toks[i].text == "final");
     let group: Vec<usize> = group.iter().copied().filter(|&i| !is_modifier(&toks[i])).collect();
     if group.is_empty() {
         return None;
@@ -441,7 +444,7 @@ fn declarator(toks: &[Tok], group: &[usize]) -> Option<Var> {
         let v = group.get(n + 1)?;
         if toks[*v].kind == Kind::Str { Some(toks[*v].text.clone()) } else { None }
     });
-    Some(Var { ty, name, value })
+    Some(Var { ty, name, value, is_final })
 }
 
 /// The variables declared inside a method body.
@@ -472,7 +475,8 @@ fn locals(toks: &[Tok], lo: usize, hi: usize) -> Vec<Var> {
 /// token after its name.
 fn var_decl(toks: &[Tok], i: usize, hi: usize) -> Option<(Var, usize)> {
     let mut j = i;
-    if toks.get(j).is_some_and(|t| t.kind == Kind::Ident && t.text == "final") {
+    let is_final = toks.get(j).is_some_and(|t| t.kind == Kind::Ident && t.text == "final");
+    if is_final {
         j += 1;
     }
     let first = toks.get(j)?;
@@ -502,7 +506,7 @@ fn var_decl(toks: &[Tok], i: usize, hi: usize) -> Option<(Var, usize)> {
     }
     let value =
         if next.is('=') { toks.get(after + 1).filter(|t| t.kind == Kind::Str).map(|t| t.text.clone()) } else { None };
-    Some((Var { ty, name: name.text.clone(), value }, after))
+    Some((Var { ty, name: name.text.clone(), value, is_final }, after))
 }
 
 fn is_modifier(t: &Tok) -> bool {
@@ -585,15 +589,16 @@ impl Scope {
     }
 
     /// A declaration: the name has the type, and holds the literal only when
-    /// the declaration gives it one. A declaration without a literal takes
-    /// the place of a constant of the same name.
+    /// the declaration gives it one and the variable is `final`. A variable
+    /// that is not final can still change, so its initializer is not read as
+    /// a constant.
     fn declare(&mut self, var: &Var) {
         self.types.insert(var.name.clone(), var.ty.clone());
         match &var.value {
-            Some(value) => {
+            Some(value) if var.is_final => {
                 self.consts.insert(var.name.clone(), value.clone());
             }
-            None => {
+            _ => {
                 self.consts.remove(&var.name);
             }
         }
@@ -1267,7 +1272,7 @@ public class OrderRepository {
     private DaoSupport daoSupport;
 
     public void save() {
-        String id = "insertOrder";
+        final String id = "insertOrder";
         id = dynamicId();
         daoSupport.update("com.acme.Mapper." + id, order);
     }
@@ -1282,9 +1287,75 @@ public class OrderRepository {
     private DaoSupport daoSupport;
 
     public void save() {
-        String id = "insertOrder";
+        final String id = "insertOrder";
         daoSupport.update("com.acme.Mapper." + id, order);
         id = dynamicId();
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "insertOrder");
+    }
+
+    #[test]
+    fn keeps_a_final_local_constant() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        final String id = "insertOrder";
+        daoSupport.update("com.acme.Mapper." + id, order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "insertOrder");
+    }
+
+    #[test]
+    fn ignores_a_local_that_is_not_final() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        String id = "insertOrder";
+        daoSupport.update("com.acme.Mapper." + id, order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn ignores_a_field_that_is_not_final_and_is_reassigned_elsewhere() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+    private String key = "com.acme.Mapper.insertOrder";
+
+    public void save() {
+        daoSupport.update(key, order);
+    }
+
+    public void refresh() {
+        key = dynamicKey();
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn keeps_a_final_field_constant() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+    private final String key = "com.acme.Mapper.insertOrder";
+
+    public void save() {
+        daoSupport.update(key, order);
     }
 }
 "#;
