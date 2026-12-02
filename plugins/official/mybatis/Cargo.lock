@@ -108,6 +108,8 @@ name = "openidea-plugin-openidea-mybatis"
 version = "0.4.2"
 dependencies = [
  "openidea-plugin",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

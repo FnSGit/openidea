@@ -17,6 +17,7 @@ use openidea_plugin::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+pub mod classpath_index;
 pub mod java_repository;
 
 /// How long a namespace without an XML file is not looked up again.
