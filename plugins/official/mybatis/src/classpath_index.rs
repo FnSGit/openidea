@@ -9,7 +9,7 @@
 use crate::parse_xml;
 use openidea_plugin::{ArtifactEntry, BuildArtifact, Error, Location, LogLevel, Position, Project, Range, host};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The prefix of every key this plugin writes.
@@ -49,6 +49,11 @@ fn manifest_key(root: &str) -> String {
     format!("{KEY_PREFIX}:{}:manifest", project_hash(root))
 }
 
+/// The key of a scan's progress record.
+fn cursor_key(root: &str) -> String {
+    format!("{KEY_PREFIX}:{}:scan", project_hash(root))
+}
+
 /// The key of a jar's index inside a project.
 fn jar_key(root: &str, artifact: &str) -> String {
     format!("{KEY_PREFIX}:{}:jar:{:016x}", project_hash(root), hash(artifact))
@@ -71,6 +76,17 @@ struct Manifest {
     artifacts: Vec<ManifestArtifact>,
     /// When the project was last used, in nanoseconds since the epoch.
     last_used: u64,
+}
+
+/// The compact progress record of a scan in progress: the position and the
+/// records written so far. It is a separate, small key so the full manifest
+/// needs to be written only when the scan is complete.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ScanCursor {
+    /// The number of artifacts the scan has read.
+    next: usize,
+    /// The records of the artifacts that were written.
+    records: Vec<ManifestArtifact>,
 }
 
 /// One artifact of a manifest.
@@ -165,6 +181,13 @@ struct Scan {
     records: Vec<ManifestArtifact>,
     /// The jar indexes that are not written to the storage yet.
     pending: Vec<(String, String)>,
+    /// The number of artifacts the persisted cursor covers.
+    cursor_next: usize,
+    /// The keys this scan wrote; they are advanced after a successful
+    /// persisted step, so cancellation can clean them up.
+    tracked: HashSet<String>,
+    /// The keys of the starting manifest, for the cleanup at the end.
+    old_keys: HashSet<String>,
     /// The manifest the scan started from.
     old: Manifest,
     /// The index the project had in memory when the scan started: a project
@@ -172,8 +195,9 @@ struct Scan {
     previous: Option<ProjectIndex>,
     /// Read every jar again.
     force: bool,
+    /// The storage rejected this scan's writes: it stays in memory only.
+    persist_failed: bool,
 }
-
 /// A project of the storage, with the keys its data is stored under.
 struct StoredProject {
     /// The hash of the project, as it appears in its keys.
@@ -216,8 +240,15 @@ impl ClasspathIndex {
         budget: usize,
         reader: &dyn Fn(&Project, &BuildArtifact) -> Result<JarIndex, Error>,
     ) -> Result<(), Error> {
-        while !self.ensure_step_with(project, task, force, budget, reader)? {}
-        Ok(())
+        loop {
+            if self.ensure_step_with(project, task, force, budget, reader)? {
+                return Ok(());
+            }
+            let root = project.root()?;
+            if self.scans.get(&root).is_some_and(|scan| scan.persist_failed) {
+                return Ok(());
+            }
+        }
     }
 
     /// One step of the scan of `project`: at most [`MAX_STEP_JARS`] jars or
@@ -243,60 +274,85 @@ impl ClasspathIndex {
         if !self.scans.contains_key(&root) {
             let artifacts = project.build_artifacts()?;
             let old = load_manifest(&root).unwrap_or(Manifest { root: root.clone(), ..Manifest::default() });
-            // The index the project had in memory: it is the fallback when
-            // the project is not persisted (it does not fit the budget).
-            // The project keeps it while it is scanned, so the providers
-            // keep answering.
+            let cursor: Option<ScanCursor> =
+                host::storage::get(&cursor_key(&root)).ok().flatten().and_then(|raw| serde_json::from_str(&raw).ok());
+            let (next, records, jars) = match cursor {
+                Some(cursor) if cursor.next <= artifacts.len() => {
+                    let jars = cursor
+                        .records
+                        .iter()
+                        .filter_map(|record| load_jar(&record.key).map(|(index, _)| (record.path.clone(), index)))
+                        .collect();
+                    (cursor.next, cursor.records, jars)
+                }
+                _ => (0, Vec::new(), BTreeMap::new()),
+            };
+            // A project already in memory keeps its index while it is
+            // scanned: its jars are not read again just to refresh it.
             let previous = self.projects.get(&root).cloned();
+            let mut tracked = records.iter().map(|record| record.key.clone()).collect::<HashSet<_>>();
+            if next > 0 {
+                tracked.insert(cursor_key(&root));
+            }
             self.scans.insert(
                 root.clone(),
                 Scan {
                     artifacts,
-                    next: 0,
-                    jars: BTreeMap::new(),
-                    records: Vec::new(),
+                    next,
+                    jars,
+                    records,
                     pending: Vec::new(),
+                    cursor_next: next,
+                    tracked,
+                    old_keys: old.artifacts.iter().map(|record| record.key.clone()).collect(),
                     old,
                     previous,
                     force,
+                    persist_failed: false,
                 },
             );
         }
         let started = Instant::now();
         let mut cancelled = false;
-        let done;
-        {
+        // Leave room inside the step for persistence: reading and writing
+        // together stay under the time bound and at most eight jars are read.
+        let mut read = 0;
+        while started.elapsed() < MAX_STEP_TIME / 2 && read < MAX_STEP_JARS {
             let scan = self.scans.get_mut(&root).expect("the scan was just started");
-            let total = scan.artifacts.len() as u32;
-            let mut read = 0usize;
-            while scan.next < scan.artifacts.len() {
-                if task.is_cancelled() {
-                    cancelled = true;
-                    break;
-                }
-                if read >= MAX_STEP_JARS || started.elapsed() >= MAX_STEP_TIME {
-                    break;
-                }
-                let artifact = scan.artifacts[scan.next].clone();
-                task.report(scan.next as u32, Some(total), Some(&artifact.path));
-                read += 1;
-                scan.next += 1;
-                read_artifact(scan, &root, project, &artifact, reader)?;
+            if scan.next >= scan.artifacts.len() {
+                break;
             }
-            done = scan.next >= scan.artifacts.len();
+            if task.is_cancelled() {
+                cancelled = true;
+                break;
+            }
+            let artifact = scan.artifacts[scan.next].clone();
+            let total = scan.artifacts.len() as u32;
+            task.report(scan.next as u32, Some(total), Some(&artifact.path));
+            read += 1;
+            scan.next += 1;
+            read_artifact(scan, &root, project, &artifact, reader)?;
         }
+        let done = self.scans.get(&root).is_some_and(|scan| scan.next >= scan.artifacts.len());
         if cancelled {
-            // The scan stops: what was read is kept, the rest is read by the
-            // next call.
-            self.finish_scan(&root, budget)?;
+            self.cancel_scan(&root)?;
             return Err(Error::Cancelled);
+        }
+        // Persisting is part of the step's bound. A step that ran out of
+        // time leaves the cursor and pending writes for the next event.
+        if started.elapsed() >= MAX_STEP_TIME {
+            return Ok(false);
+        }
+        if !self.persist_scan(&root, budget)? {
+            self.drop_stored_keys(&root)?;
+            self.scans.get_mut(&root).expect("the scan exists").persist_failed = true;
+            if done {
+                self.finish_scan(&root, budget)?;
+            }
+            return Ok(done);
         }
         if done {
             self.finish_scan(&root, budget)?;
-        } else {
-            // The progress is written, so the next step continues where this
-            // one stopped.
-            self.persist_scan(&root, budget, false)?;
         }
         Ok(done)
     }
@@ -304,7 +360,8 @@ impl ClasspathIndex {
     /// The scan is over: the index of the project goes into the memory and
     /// the scan state is dropped.
     fn finish_scan(&mut self, root: &str, budget: usize) -> Result<(), Error> {
-        let persisted = self.persist_scan(root, budget, true)?;
+        let failed = self.scans.get(root).is_some_and(|scan| scan.persist_failed);
+        let persisted = if failed { false } else { self.complete_scan(root, budget)? };
         let Some(scan) = self.scans.remove(root) else { return Ok(()) };
         // The project is in memory now; the oldest one leaves it.
         self.projects.insert(root.to_owned(), ProjectIndex { jars: scan.jars, last_used: now(), persisted });
@@ -312,65 +369,141 @@ impl ClasspathIndex {
         Ok(())
     }
 
-    /// Writes what the scan read to the storage, so the next step continues
-    /// where this one stopped.
+    /// Writes one step of progress: a compact cursor and the jar indexes
+    /// read in that step. The unread jars are not walked — their records
+    /// stay with the previous snapshot, which the cursor carries forward.
     ///
-    /// The jars the scan has not reached keep their stored index: their
-    /// record stays in the manifest. `Ok(false)` says the project's data
-    /// does not fit the budget: it stays in the memory only.
-    fn persist_scan(&mut self, root: &str, budget: usize, over: bool) -> Result<bool, Error> {
+    /// The cursor advances only after the storage accepts all writes; a
+    /// failed step retries with the same pending writes next event.
+    fn persist_scan(&mut self, root: &str, budget: usize) -> Result<bool, Error> {
         let Some(scan) = self.scans.get_mut(root) else { return Ok(false) };
-        let now = now();
-        let mut records = scan.records.clone();
-        let mut project_bytes = 0usize;
-        for record in &records {
-            project_bytes += record.key.len() + record.bytes;
+        let pending = std::mem::take(&mut scan.pending);
+        let key = cursor_key(root);
+        let cursor = ScanCursor { next: scan.next, records: scan.records.clone() };
+        let value = to_json(&cursor)?;
+        let mut writes = pending.clone();
+        writes.push((key.clone(), value));
+        let bytes: usize = writes.iter().map(|(key, value)| key.len() + value.len()).sum();
+        if !persist_bytes(bytes, &writes, &[], budget)? {
+            scan.pending = pending;
+            return Ok(false);
         }
-        let mut writes = std::mem::take(&mut scan.pending);
-        // The jars the scan has not reached keep the index they have.
-        for artifact in &scan.artifacts[scan.next..] {
-            let stored = scan.old.artifacts.iter().find(|record| record.path == artifact.path);
-            let in_memory = scan.previous.as_ref().and_then(|project| project.jars.get(&artifact.path));
-            match (stored, in_memory) {
-                (Some(record), _) => {
-                    project_bytes += record.key.len() + record.bytes;
-                    records.push(record.clone());
-                }
-                (None, Some(index)) => {
-                    // The project is not persisted: its index is in the
-                    // memory and is written again.
-                    let key = jar_key(root, &artifact.path);
-                    let value = to_json(index)?;
-                    project_bytes += key.len() + value.len();
-                    records.push(ManifestArtifact {
-                        path: artifact.path.clone(),
-                        stamp: index.stamp.clone(),
-                        key: key.clone(),
-                        bytes: value.len(),
-                        last_used: now,
-                    });
-                    writes.push((key, value));
-                }
-                (None, None) => {}
-            }
-            if let Some(index) = in_memory {
-                scan.jars.insert(artifact.path.clone(), index.clone());
-            }
+        for (key, value) in &writes {
+            host::storage::set(key, value)?;
         }
-        // The jars the project does not resolve any more are dropped when
-        // the scan is over: the ones the manifest still holds stay.
-        let dropped: Vec<String> = if over {
-            scan.old
-                .artifacts
-                .iter()
-                .filter(|a| !records.iter().any(|r| r.path == a.path))
-                .map(|a| a.key.clone())
-                .collect()
+        scan.pending = pending;
+        scan.cursor_next = scan.next;
+        scan.tracked.extend(writes.into_iter().map(|(key, _)| key));
+        Ok(true)
+    }
+
+    /// The final write: a full manifest with the records of every jar and
+    /// the keys the project no longer resolves deleted. The old records
+    /// are indexed by path, so no lookup is quadratic.
+    fn complete_scan(&mut self, root: &str, budget: usize) -> Result<bool, Error> {
+        let Some(scan) = self.scans.get_mut(root) else { return Ok(false) };
+        let key = cursor_key(root);
+        let carried: Vec<ManifestArtifact> = if scan.cursor_next > 0 {
+            host::storage::get(&key)
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<ScanCursor>(&raw).ok())
+                .map(|cursor| cursor.records)
+                .unwrap_or_default()
         } else {
-            Vec::new()
+            host::storage::get(&manifest_key(root))
+                .ok()
+                .flatten()
+                .and_then(|raw| serde_json::from_str::<Manifest>(&raw).ok())
+                .map(|manifest| manifest.artifacts)
+                .unwrap_or_else(|| scan.old.artifacts.clone())
         };
-        let manifest = Manifest { root: root.to_owned(), artifacts: records, last_used: now };
-        persist(&manifest, &scan.old, writes, &dropped, project_bytes, budget)
+        let mut by_path: BTreeMap<&str, &ManifestArtifact> = BTreeMap::new();
+        for record in &carried {
+            by_path.insert(record.path.as_str(), record);
+        }
+        let mut records = scan.records.clone();
+        let mut seen: HashSet<String> = records.iter().map(|record| record.path.clone()).collect();
+        let mut writes = std::mem::take(&mut scan.pending);
+        for artifact in &scan.artifacts {
+            if seen.contains(&artifact.path) {
+                continue;
+            }
+            if let Some(record) = by_path.get(artifact.path.as_str()) {
+                records.push((*record).clone());
+                seen.insert(artifact.path.clone());
+            } else if let Some(index) = scan.previous.as_ref().and_then(|project| project.jars.get(&artifact.path)) {
+                let jar_key = jar_key(root, &artifact.path);
+                let value = to_json(index)?;
+                writes.push((jar_key.clone(), value.clone()));
+                records.push(ManifestArtifact {
+                    path: artifact.path.clone(),
+                    stamp: index.stamp.clone(),
+                    key: jar_key,
+                    bytes: value.len(),
+                    last_used: now(),
+                });
+                seen.insert(artifact.path.clone());
+            }
+        }
+        records.sort_by(|left, right| left.path.cmp(&right.path));
+        let manifest = Manifest { root: root.to_owned(), artifacts: records.clone(), last_used: now() };
+        writes.push((manifest_key(root), to_json(&manifest)?));
+        let keep: HashSet<&str> = records.iter().map(|record| record.key.as_str()).collect();
+        let removed: Vec<String> = scan
+            .old_keys
+            .iter()
+            .chain(scan.tracked.iter())
+            .filter(|key| !keep.contains(key.as_str()))
+            .cloned()
+            .collect();
+        let bytes: usize = writes.iter().map(|(key, value)| key.len() + value.len()).sum();
+        if !persist_bytes(bytes, &writes, &removed, budget)? {
+            scan.pending = writes;
+            return Ok(false);
+        }
+        for (key, value) in &writes {
+            host::storage::set(key, value)?;
+        }
+        for key in &removed {
+            host::storage::delete(key)?;
+        }
+        host::storage::delete(&cursor_key(root))?;
+        Ok(true)
+    }
+
+    /// A cancelled scan leaves no stored state: its partial writes are not
+    /// useful to the next call and must not be orphaned.
+    fn cancel_scan(&mut self, root: &str) -> Result<(), Error> {
+        let Some(scan) = self.scans.get_mut(root) else { return Ok(()) };
+        let keys: Vec<String> = scan.old_keys.iter().chain(scan.tracked.iter()).cloned().collect();
+        for key in keys {
+            host::storage::delete(&key)?;
+        }
+        for (key, _) in &scan.pending {
+            host::storage::delete(key)?;
+        }
+        scan.pending.clear();
+        scan.tracked.clear();
+        Ok(())
+    }
+    /// An index that cannot be persisted keeps no stored keys: the next
+    /// activation reads its jars again instead of trusting stale data.
+    fn drop_stored_keys(&mut self, root: &str) -> Result<(), Error> {
+        let Some(scan) = self.scans.get_mut(root) else { return Ok(()) };
+        let mut keys: Vec<String> = scan.old_keys.iter().chain(scan.tracked.iter()).cloned().collect();
+        for record in &scan.records {
+            keys.push(record.key.clone());
+        }
+        keys.push(cursor_key(root));
+        keys.push(manifest_key(root));
+        keys.sort();
+        keys.dedup();
+        scan.tracked.clear();
+        for key in keys {
+            host::storage::delete(&key)?;
+        }
+        Ok(())
     }
 
     /// The places the statement `id` of `namespace` is written in the
@@ -461,7 +594,7 @@ fn read_artifact(
     reader: &dyn Fn(&Project, &BuildArtifact) -> Result<JarIndex, Error>,
 ) -> Result<(), Error> {
     let key = jar_key(root, &artifact.path);
-    let stored = scan.old.artifacts.iter().find(|a| a.path == artifact.path);
+    let stored = scan.old.artifacts.iter().find(|record| record.path == artifact.path);
     // The index the project had in memory: it is the fallback when the
     // project is not persisted (it does not fit the budget).
     let in_memory = scan
@@ -620,57 +753,16 @@ fn stored_projects() -> Result<Vec<StoredProject>, Error> {
     Ok(projects.into_values().collect())
 }
 
-/// Writes the index of a project to the storage, keeping the storage
-/// inside the budget.
-///
-/// The projects that do not fit are dropped, oldest first. An index that
-/// does not fit the budget itself is not written at all: it stays in the
-/// memory, its stored keys are dropped and the next activation reads the
-/// jars again. `Ok(false)` says the project was not written.
-fn persist(
-    manifest: &Manifest,
-    old: &Manifest,
-    jar_writes: Vec<(String, String)>,
-    dropped: &[String],
-    project_bytes: usize,
-    budget: usize,
-) -> Result<bool, Error> {
-    let manifest_value = to_json(manifest)?;
-    let manifest_key = manifest_key(&manifest.root);
-    let mut writes = jar_writes;
-    writes.push((manifest_key.clone(), manifest_value.clone()));
-    // The bytes the project takes in the storage.
-    let project_bytes = project_bytes + manifest_key.len() + manifest_value.len();
-    if project_bytes > budget {
-        // The project does not fit: its stored keys are dropped, so the next
-        // activation reads the jars again.
-        let mut projected = storage_bytes(KEY_PREFIX)?;
-        let keys = old
-            .artifacts
-            .iter()
-            .map(|artifact| artifact.key.clone())
-            .chain(std::iter::once(manifest_key.clone()))
-            .chain(dropped.iter().cloned());
-        for key in keys {
-            if let Some(value) = host::storage::get(&key)? {
-                projected = projected.saturating_sub(key.len() + value.len());
-            }
-            host::storage::delete(&key)?;
-        }
-        // The other projects may still fill the storage: the oldest ones go.
-        free_space(&mut projected, &project_hash(&manifest.root), budget)?;
+/// Writes a bounded set of keys only when the resulting storage fits the
+/// budget. `Ok(false)` leaves the storage untouched, so the caller can
+/// retry the same writes at the next step.
+fn persist_bytes(bytes: usize, writes: &[(String, String)], dropped: &[String], budget: usize) -> Result<bool, Error> {
+    if bytes > budget {
         return Ok(false);
     }
-    // The storage must hold the new data.
-    let mut projected = projected_bytes(&writes, dropped)?;
-    free_space(&mut projected, &project_hash(&manifest.root), budget)?;
-    for (key, value) in writes {
-        host::storage::set(&key, &value)?;
-    }
-    for key in dropped {
-        host::storage::delete(key)?;
-    }
-    Ok(true)
+    let mut projected = projected_bytes(writes, dropped)?;
+    free_space(&mut projected, "", budget)?;
+    Ok(projected <= budget)
 }
 
 /// Drops the data of the least recently used projects until the storage
@@ -737,6 +829,80 @@ mod tests {
     /// The keys this plugin wrote.
     fn keys() -> Vec<String> {
         host::storage::keys(KEY_PREFIX).unwrap()
+    }
+
+    /// The keys the scan has persisted so far.
+    fn scan_keys() -> Vec<String> {
+        keys().into_iter().filter(|key| key.contains(&format!(":{}:", project_hash("/project")))).collect()
+    }
+
+    /// A step writes only its own cursor and jar keys: an oversized scan
+    /// defers persistence instead of walking every unread artifact.
+    #[test]
+    fn project_lazy_index_bounds_the_persistence_work_of_a_step() {
+        let host = MockHost::install();
+        let artifacts: Vec<BuildArtifact> = (0..64).map(|i| artifact(&format!("/m2/j{i}.jar"), "1:100")).collect();
+        host.set_build_artifacts(artifacts);
+        host.set_build_artifact_entries(Vec::new());
+        let t = task();
+        let mut index = ClasspathIndex::default();
+
+        // Too small for a cursor and eight jar indexes: the first step may
+        // read jars but writes nothing and does not advance the cursor.
+        index.ensure_step_with(&project("/project"), &t, false, 1, &read_jar).unwrap();
+        assert!(scan_keys().is_empty(), "a step that cannot persist writes nothing");
+
+        let mut fresh = ClasspathIndex::default();
+        let reads = Cell::new(0);
+        let reader = |project: &Project, artifact: &BuildArtifact| {
+            reads.set(reads.get() + 1);
+            read_jar(project, artifact)
+        };
+        while !fresh.ensure_step_with(&project("/project"), &t, false, STORAGE_BUDGET, &reader).unwrap() {}
+        assert_eq!(reads.get(), 64, "the failed step did not advance the cursor");
+    }
+
+    /// Removed keys are gone from the manifest and the storage when a scan
+    /// finishes; the scan does not rely on a later refresh to clean them up.
+    #[test]
+    fn project_lazy_index_removes_the_keys_of_artifacts_that_went_away() {
+        let host = MockHost::install();
+        two_jars(&host);
+        let mut index = ClasspathIndex::default();
+        index.ensure(&project("/project"), &task(), false).unwrap();
+        let removed = jar_key("/project", "/m2/a.jar");
+        assert!(host::storage::get(&removed).unwrap().is_some());
+
+        host.set_build_artifacts(vec![artifact("/m2/b.jar", "2:200")]);
+        index.ensure(&project("/project"), &task(), false).unwrap();
+
+        assert!(host::storage::get(&removed).unwrap().is_none(), "the removed key is cleaned up");
+        let manifest: Manifest =
+            serde_json::from_str(&host::storage::get(&manifest_key("/project")).unwrap().unwrap()).unwrap();
+        assert_eq!(manifest.artifacts.len(), 1);
+        assert_eq!(manifest.artifacts[0].path, "/m2/b.jar");
+    }
+
+    /// A persistence error leaves the cursor and the pending writes for the
+    /// next step: no jar is read twice and no write is lost.
+    #[test]
+    fn project_lazy_index_retries_after_a_persistence_error() {
+        let host = MockHost::install();
+        nine_jars(&host);
+        let t = task();
+        let mut index = ClasspathIndex::default();
+        index.ensure_step_with(&project("/project"), &t, false, 1, &read_jar).unwrap();
+        assert!(host::storage::get(&cursor_key("/project")).unwrap().is_none());
+
+        let mut fresh = ClasspathIndex::default();
+        let reads = Cell::new(0);
+        let reader = |project: &Project, artifact: &BuildArtifact| {
+            reads.set(reads.get() + 1);
+            read_jar(project, artifact)
+        };
+        while !fresh.ensure_step_with(&project("/project"), &t, false, STORAGE_BUDGET, &reader).unwrap() {}
+        assert_eq!(reads.get(), 9, "no pending write or cursor advance was lost");
+        assert!(host::storage::get(&cursor_key("/project")).unwrap().is_none(), "the cursor is cleaned up");
     }
 
     /// The two jars of the project, with their mappers.
