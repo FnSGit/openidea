@@ -107,6 +107,19 @@ fn the_sdk_carries_the_hosts_wit() {
     }
 }
 
+/// The SDK the repository ships must target this host's API: a plugin built
+/// with it calls functions this host may not have.
+#[test]
+fn the_sdk_targets_this_hosts_api() {
+    let source = std::fs::read_to_string(repo().join("sdk/rust/openidea-plugin/src/lib.rs")).unwrap();
+    let sdk = source
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("pub const API_VERSION: &str = \""))
+        .and_then(|v| v.split('"').next())
+        .expect("the SDK declares no API_VERSION");
+    assert_eq!(sdk, API_VERSION, "the SDK targets plugin API {sdk}, this host implements {API_VERSION}");
+}
+
 #[test]
 fn the_version_check_runs_compatible_components_and_explains_the_rest() {
     let host = v("1.19.0");

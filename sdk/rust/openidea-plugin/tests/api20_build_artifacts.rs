@@ -23,6 +23,19 @@ fn project() -> openidea_plugin::Project {
     openidea_plugin::host::projects().unwrap().into_iter().next().expect("the mock project")
 }
 
+/// The SDK's own API version must match the WIT it ships, or a plugin built
+/// with it asks for functions the host does not have.
+#[test]
+fn the_sdk_targets_the_api_of_its_own_wit() {
+    let wit = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/wit/plugin.wit")).unwrap();
+    let package = wit
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("package openidea:plugin@"))
+        .expect("the SDK's wit declares no package version");
+    let minor = package.trim_end_matches(';').split('.').take(2).collect::<Vec<_>>().join(".");
+    assert_eq!(openidea_plugin::API_VERSION, minor, "the SDK targets a different plugin API than its wit");
+}
+
 #[test]
 fn a_project_lists_its_resolved_artifacts() {
     let mock = MockHost::install().with_capabilities(&["project.read", "build.read"]);
@@ -80,6 +93,22 @@ fn only_the_asked_artifacts_are_read() {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].artifact_path, "/m2/b.jar");
     assert_eq!(entries[0].entry_path, "com/acme/B.xml");
+}
+
+#[test]
+fn an_unresolved_artifact_is_never_read() {
+    let mock = MockHost::install().with_capabilities(&["project.read", "build.read"]);
+    mock.set_project_root(Some("/p"));
+    mock.set_build_artifacts(vec![artifact("/m2/a.jar")]);
+    mock.set_build_artifact_entries(vec![
+        entry("/m2/a.jar", "com/acme/A.xml", Some("<a/>")),
+        entry("/m2/other.jar", "com/acme/Other.xml", Some("<other/>")),
+    ]);
+
+    // The host only reads the artifacts it resolved: asking for another path
+    // yields no entry of it, not the stored one.
+    let entries = project().build_artifact_entries(&["/m2/other.jar".into()], "**/*.xml", 100).unwrap();
+    assert!(entries.is_empty());
 }
 
 #[test]

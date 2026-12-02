@@ -2901,8 +2901,9 @@ pub mod current {
             Ok(s.build_artifacts.clone())
         })
     }
-    /// The entries of the given artifacts whose entry path matches `glob`, at
-    /// most `limit` of them.
+    /// The entries of the given resolved artifacts whose entry path matches
+    /// `glob`, at most `limit` of them. An artifact the project does not
+    /// resolve is never read, as the host refuses it.
     pub fn build_artifact_entries(
         _project: &ProjectRes,
         artifacts: &[String],
@@ -2918,6 +2919,11 @@ pub mod current {
             for entry in &s.artifact_entries {
                 if out.len() >= limit as usize {
                     break;
+                }
+                // Only an artifact the project resolves may be read, and only
+                // the ones this call asked for.
+                if !s.build_artifacts.iter().any(|a| a.path == entry.artifact_path) {
+                    continue;
                 }
                 if !artifacts.iter().any(|a| a == &entry.artifact_path) {
                     continue;
