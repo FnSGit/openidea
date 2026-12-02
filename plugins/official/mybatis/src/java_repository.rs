@@ -310,6 +310,11 @@ fn is_public_type(toks: &[Tok], i: usize) -> bool {
         j -= 1;
         let t = &toks[j];
         if t.kind != Kind::Ident {
+            // `non-sealed` is written with a hyphen: `non`, `-`, `sealed`.
+            if t.is('-') && j > 0 && toks[j - 1].kind == Kind::Ident && toks[j - 1].text == "non" {
+                j -= 1;
+                continue;
+            }
             break;
         }
         match t.text.as_str() {
@@ -459,17 +464,30 @@ fn declarators(toks: &[Tok], header: &[usize]) -> Vec<Var> {
         }
         groups.last_mut().expect("a group is always open").push(i);
     }
-    groups.iter().filter_map(|g| declarator(toks, g)).collect()
+    let mut out: Vec<Var> = Vec::new();
+    let mut previous: Option<Var> = None;
+    for group in &groups {
+        // A name after a comma has no type of its own (`String a = "x", b;`):
+        // it takes the type of the name before it.
+        if let Some(var) = declarator(toks, group, previous.as_ref()) {
+            previous = Some(var.clone());
+            out.push(var);
+        }
+    }
+    out
 }
 
-/// The variable a declaration group declares.
-fn declarator(toks: &[Tok], group: &[usize]) -> Option<Var> {
-    let is_final = group.iter().any(|&i| toks[i].kind == Kind::Ident && toks[i].text == "final");
+/// The variable a declaration group declares. A group that names no type of
+/// its own takes the type — and the finality — of the group before it.
+fn declarator(toks: &[Tok], group: &[usize], previous: Option<&Var>) -> Option<Var> {
+    let own_final = group.iter().any(|&i| toks[i].kind == Kind::Ident && toks[i].text == "final");
     let group: Vec<usize> = group.iter().copied().filter(|&i| !is_modifier(&toks[i])).collect();
     if group.is_empty() {
         return None;
     }
+    let is_final = own_final || previous.is_some_and(|p| p.is_final);
     let mut angle = 0i32;
+    let mut paren = 0i32;
     let mut assign = None;
     for (n, &i) in group.iter().enumerate() {
         let t = &toks[i];
@@ -478,7 +496,13 @@ fn declarator(toks: &[Tok], group: &[usize]) -> Option<Var> {
                 angle += 1;
             } else if t.is('>') {
                 angle -= 1;
-            } else if t.is('=') && angle <= 0 {
+            } else if t.is('(') {
+                paren += 1;
+            } else if t.is(')') {
+                paren -= 1;
+            } else if t.is('=') && angle <= 0 && paren == 0 {
+                // An `=` inside parentheses belongs to an annotation's
+                // argument, not to the declaration.
                 assign = Some(n);
                 break;
             }
@@ -490,8 +514,12 @@ fn declarator(toks: &[Tok], group: &[usize]) -> Option<Var> {
     // The type is the part before the name; a generic type's arguments are
     // skipped, and a qualified type keeps its last name (`a.b.C` is `C`).
     let base: Vec<usize> = decl[..name_at].iter().copied().take_while(|&i| !toks[i].is('<')).collect();
-    let ty =
-        base.iter().rev().find_map(|&i| if toks[i].kind == Kind::Ident { Some(toks[i].text.clone()) } else { None })?;
+    let found =
+        base.iter().rev().find_map(|&i| if toks[i].kind == Kind::Ident { Some(toks[i].text.clone()) } else { None });
+    let ty = match found {
+        Some(ty) => ty,
+        None => previous?.ty.clone(),
+    };
     // A keyword is never a type: a nested class (`class Inner`) is not a
     // variable.
     if is_keyword(&ty) {
@@ -517,9 +545,9 @@ fn locals(toks: &[Tok], lo: usize, hi: usize) -> Vec<Var> {
             i += 1;
             continue;
         }
-        if at_start && let Some((var, next)) = var_decl(toks, i, hi) {
-            out.push(var);
-            i = next + 1;
+        if at_start && let Some((vars, next)) = var_decls(toks, i, hi) {
+            out.extend(vars);
+            i = next;
             at_start = false;
             continue;
         }
@@ -529,9 +557,12 @@ fn locals(toks: &[Tok], lo: usize, hi: usize) -> Vec<Var> {
     out
 }
 
-/// The variable declared at the start of a statement, and the index of the
-/// token after its name.
-fn var_decl(toks: &[Tok], i: usize, hi: usize) -> Option<(Var, usize)> {
+/// The variables declared at the start of a statement, and the index of the
+/// statement's semicolon.
+///
+/// A statement may declare more than one variable (`String a = "x", b;`):
+/// every name is read on its own, with its own value.
+fn var_decls(toks: &[Tok], i: usize, hi: usize) -> Option<(Vec<Var>, usize)> {
     let mut j = i;
     let is_final = toks.get(j).is_some_and(|t| t.kind == Kind::Ident && t.text == "final");
     if is_final {
@@ -553,22 +584,29 @@ fn var_decl(toks: &[Tok], i: usize, hi: usize) -> Option<(Var, usize)> {
     while j + 1 < hi && toks[j].is('[') && toks[j + 1].is(']') {
         j += 2;
     }
-    let name = toks.get(j)?;
-    if name.kind != Kind::Ident {
-        return None;
+    let mut vars: Vec<Var> = Vec::new();
+    loop {
+        let name = toks.get(j)?;
+        if name.kind != Kind::Ident {
+            return None;
+        }
+        let name = name.text.clone();
+        j += 1;
+        let mut value = None;
+        if toks.get(j).is_some_and(|t| t.is('=')) {
+            let start = j + 1;
+            let end = declarator_end(toks, start, hi);
+            value = single_literal(toks, start, end);
+            j = end;
+        }
+        vars.push(Var { ty: ty.clone(), name, value, is_final });
+        // A comma starts another name of the same type.
+        if !toks.get(j).is_some_and(|t| t.is(',')) {
+            break;
+        }
+        j += 1;
     }
-    let after = j + 1;
-    let next = toks.get(after)?;
-    if !(next.is('=') || next.is(';') || next.is(',')) {
-        return None;
-    }
-    let value = if next.is('=') {
-        let end = end_of_statement(toks, after + 1, hi);
-        single_literal(toks, after + 1, end)
-    } else {
-        None
-    };
-    Some((Var { ty, name: name.text.clone(), value, is_final }, after))
+    Some((vars, j))
 }
 
 fn is_modifier(t: &Tok) -> bool {
@@ -1046,9 +1084,11 @@ fn statements_in(
             }
         }
         // A declaration at the start of a statement.
-        if at_start && let Some((var, next)) = var_decl(toks, i, hi) {
-            scope.declare(&var);
-            i = next + 1;
+        if at_start && let Some((vars, next)) = var_decls(toks, i, hi) {
+            for var in &vars {
+                scope.declare(var);
+            }
+            i = next;
             at_start = false;
             continue;
         }
@@ -1095,20 +1135,53 @@ fn params(toks: &[Tok], paren: usize) -> Vec<Var> {
     let Some(close) = match_paren(toks, paren) else { return Vec::new() };
     let mut groups: Vec<Vec<usize>> = vec![vec![]];
     let mut angle = 0i32;
+    let mut paren_depth = 0i32;
     for (i, t) in toks.iter().enumerate().take(close).skip(paren + 1) {
         if t.kind == Kind::Punct {
             if t.is('<') {
                 angle += 1;
             } else if t.is('>') {
                 angle -= 1;
-            } else if t.is(',') && angle <= 0 {
+            } else if t.is('(') {
+                paren_depth += 1;
+            } else if t.is(')') {
+                paren_depth -= 1;
+            } else if t.is(',') && angle <= 0 && paren_depth == 0 {
                 groups.push(vec![]);
                 continue;
             }
         }
         groups.last_mut().expect("a group is always open").push(i);
     }
-    groups.iter().filter_map(|g| declarator(toks, g)).collect()
+    groups.iter().filter_map(|g| declarator(toks, &without_annotations(toks, g), None)).collect()
+}
+
+/// The tokens of a declaration without the annotations in front of it: an
+/// annotation's arguments are not part of the declaration.
+fn without_annotations(toks: &[Tok], group: &[usize]) -> Vec<usize> {
+    let mut k = 0;
+    while k < group.len() && toks[group[k]].is('@') {
+        k += 1;
+        if k < group.len() && toks[group[k]].kind == Kind::Ident {
+            k += 1;
+        }
+        if k < group.len() && toks[group[k]].is('(') {
+            let mut depth = 0i32;
+            while k < group.len() {
+                if toks[group[k]].is('(') {
+                    depth += 1;
+                } else if toks[group[k]].is(')') {
+                    depth -= 1;
+                    if depth == 0 {
+                        k += 1;
+                        break;
+                    }
+                }
+                k += 1;
+            }
+        }
+    }
+    group[k..].to_vec()
 }
 
 /// The end of the first argument of a call: the comma that ends it, or the
@@ -1139,8 +1212,9 @@ fn single_literal(toks: &[Tok], from: usize, end: usize) -> Option<String> {
     None
 }
 
-/// The semicolon that ends the statement at `from`.
-fn end_of_statement(toks: &[Tok], from: usize, hi: usize) -> usize {
+/// The end of a declarator's value: the comma that ends it, or the
+/// semicolon that ends the statement.
+fn declarator_end(toks: &[Tok], from: usize, hi: usize) -> usize {
     let mut depth = 0i32;
     for (i, t) in toks.iter().enumerate().take(hi).skip(from) {
         if t.kind != Kind::Punct {
@@ -1150,7 +1224,7 @@ fn end_of_statement(toks: &[Tok], from: usize, hi: usize) -> usize {
             depth += 1;
         } else if t.is(')') || t.is(']') {
             depth -= 1;
-        } else if t.is(';') && depth == 0 {
+        } else if depth == 0 && (t.is(',') || t.is(';')) {
             return i;
         }
     }
@@ -1704,5 +1778,67 @@ public final class OrderRepository {
         assert_eq!(class.name.as_deref(), Some("OrderRepository"));
         assert_eq!(statement_refs(source, "save").len(), 1);
         assert!(statement_refs(source, "other").is_empty());
+    }
+
+    #[test]
+    fn an_annotated_parameter_shadows_a_field_constant() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+    private final String key = "com.acme.Mapper.insertOrder";
+
+    public void save(@Anno(value = "x") String key) {
+        daoSupport.update(key, order);
+    }
+}
+"#;
+        assert!(statement_refs(source, "save").is_empty());
+    }
+
+    #[test]
+    fn an_annotated_parameter_takes_part_in_the_receiver_types() {
+        let source = r#"public class MigrateStep {
+    private UserRepository repo;
+
+    public void migrate(@Anno(value = "x") OtherRepository repo) {
+        repo.save();
+    }
+}
+"#;
+        assert_eq!(resolve_receiver_type(source, "repo"), None);
+    }
+
+    #[test]
+    fn reads_a_public_non_sealed_class() {
+        let source = r#"class Helper {
+}
+
+public non-sealed class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        daoSupport.update("com.acme.Mapper.insertOrder", order);
+    }
+}
+"#;
+        let class = parse_class(source);
+        assert_eq!(class.name.as_deref(), Some("OrderRepository"));
+        assert_eq!(statement_refs(source, "save").len(), 1);
+    }
+
+    #[test]
+    fn reads_a_multi_declarator_final_local() {
+        let source = r#"public class OrderRepository {
+    private DaoSupport daoSupport;
+
+    public void save() {
+        final String key = "com.acme.Mapper.selectById", other = "x";
+        daoSupport.update(key, order);
+    }
+}
+"#;
+        let refs = statement_refs(source, "save");
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].namespace, "com.acme.Mapper");
+        assert_eq!(refs[0].id, "selectById");
     }
 }
