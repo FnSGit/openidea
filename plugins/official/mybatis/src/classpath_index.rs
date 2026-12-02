@@ -35,14 +35,19 @@ fn hash(text: &str) -> u64 {
     hash
 }
 
+/// The hash of a project, as it appears in the keys of its data.
+fn project_hash(root: &str) -> String {
+    format!("{:016x}", hash(root))
+}
+
 /// The key of a project's manifest.
 fn manifest_key(root: &str) -> String {
-    format!("{KEY_PREFIX}:{:016x}:manifest", hash(root))
+    format!("{KEY_PREFIX}:{}:manifest", project_hash(root))
 }
 
 /// The key of a jar's index inside a project.
 fn jar_key(root: &str, artifact: &str) -> String {
-    format!("{KEY_PREFIX}:{:016x}:jar:{:016x}", hash(root), hash(artifact))
+    format!("{KEY_PREFIX}:{}:jar:{:016x}", project_hash(root), hash(artifact))
 }
 
 /// When the index was used, in nanoseconds since the epoch.
@@ -141,8 +146,8 @@ struct ProjectIndex {
 
 /// A project of the storage, with the keys its data is stored under.
 struct StoredProject {
-    /// The project's root.
-    root: String,
+    /// The hash of the project, as it appears in its keys.
+    hash: String,
     /// When the project was last used.
     last_used: u64,
     /// The keys of its manifest and of its jars.
@@ -250,13 +255,39 @@ impl ClasspathIndex {
             });
         }
         if cancelled {
-            // The jars that were not reached keep their stored index.
-            for record in &old.artifacts {
-                let reached = records.iter().any(|r| r.path == record.path);
-                let resolved = artifacts.iter().any(|a| a.path == record.path);
-                if !reached && resolved {
-                    project_bytes += record.key.len() + record.bytes;
-                    records.push(record.clone());
+            // The jars that were not reached keep their index: the stored
+            // one, or — for a project that is not persisted — the one in the
+            // memory, so the index of the project stays usable.
+            for artifact in &artifacts {
+                if records.iter().any(|record| record.path == artifact.path) {
+                    continue;
+                }
+                let stored = old.artifacts.iter().find(|record| record.path == artifact.path);
+                let in_memory = previous.as_ref().and_then(|project| project.jars.get(&artifact.path));
+                match (stored, in_memory) {
+                    (Some(record), _) => {
+                        project_bytes += record.key.len() + record.bytes;
+                        records.push(record.clone());
+                    }
+                    (None, Some(index)) => {
+                        // The project is not persisted: its index is in the
+                        // memory and is written again.
+                        let key = jar_key(&root, &artifact.path);
+                        let value = to_json(index)?;
+                        project_bytes += key.len() + value.len();
+                        records.push(ManifestArtifact {
+                            path: artifact.path.clone(),
+                            stamp: index.stamp.clone(),
+                            key: key.clone(),
+                            bytes: value.len(),
+                            last_used: now,
+                        });
+                        writes.push((key, value));
+                    }
+                    (None, None) => {}
+                }
+                if let Some(index) = in_memory {
+                    jars.insert(artifact.path.clone(), index.clone());
                 }
             }
         }
@@ -377,43 +408,61 @@ fn to_json<T: Serialize>(value: &T) -> Result<String, Error> {
 }
 
 /// The bytes the keys with `prefix` take in the storage.
-fn storage_bytes(prefix: &str) -> usize {
-    let Ok(keys) = host::storage::keys(prefix) else { return 0 };
-    keys.iter().map(|key| key.len() + host::storage::get(key).ok().flatten().map_or(0, |value| value.len())).sum()
+fn storage_bytes(prefix: &str) -> Result<usize, Error> {
+    let keys = host::storage::keys(prefix)?;
+    let mut total = 0;
+    for key in keys {
+        total += key.len() + host::storage::get(&key)?.map_or(0, |value| value.len());
+    }
+    Ok(total)
 }
 
 /// The bytes the storage holds after the writes and the deletions.
-fn projected_bytes(writes: &[(String, String)], dropped: &[String]) -> usize {
-    let mut total = storage_bytes(KEY_PREFIX);
+fn projected_bytes(writes: &[(String, String)], dropped: &[String]) -> Result<usize, Error> {
+    let mut total = storage_bytes(KEY_PREFIX)?;
     for key in dropped {
-        if let Ok(Some(value)) = host::storage::get(key) {
+        if let Some(value) = host::storage::get(key)? {
             total = total.saturating_sub(key.len() + value.len());
         }
     }
     for (key, value) in writes {
-        if let Ok(Some(old)) = host::storage::get(key) {
+        if let Some(old) = host::storage::get(key)? {
             total = total.saturating_sub(key.len() + old.len());
         }
         total += key.len() + value.len();
     }
-    total
+    Ok(total)
 }
 
 /// The projects in the storage, with the keys their data is stored under.
-fn stored_projects() -> Vec<StoredProject> {
-    let Ok(keys) = host::storage::keys(KEY_PREFIX) else { return Vec::new() };
-    let mut out = Vec::new();
+///
+/// The keys of a project are found by its name in the key namespace, not by
+/// its manifest: a manifest that cannot be read does not keep the jars of
+/// the project from being dropped.
+fn stored_projects() -> Result<Vec<StoredProject>, Error> {
+    let keys = host::storage::keys(KEY_PREFIX)?;
+    let mut projects: BTreeMap<String, StoredProject> = BTreeMap::new();
     for key in keys {
-        if !key.ends_with(":manifest") {
-            continue;
-        }
-        let Some(raw) = host::storage::get(&key).ok().flatten() else { continue };
-        let Ok(manifest) = serde_json::from_str::<Manifest>(&raw) else { continue };
-        let mut keys = vec![key];
-        keys.extend(manifest.artifacts.iter().map(|artifact| artifact.key.clone()));
-        out.push(StoredProject { root: manifest.root, last_used: manifest.last_used, keys });
+        let Some(rest) = key.strip_prefix(KEY_PREFIX) else { continue };
+        let Some((project, _)) = rest.split_once(':') else { continue };
+        let entry = projects.entry(project.to_owned()).or_insert_with(|| StoredProject {
+            hash: project.to_owned(),
+            last_used: 0,
+            keys: Vec::new(),
+        });
+        entry.keys.push(key);
     }
-    out
+    // The time a project was last used is in its manifest: a manifest that
+    // cannot be read leaves the project the oldest one.
+    for project in projects.values_mut() {
+        let Some(manifest) = project.keys.iter().find(|key| key.ends_with(":manifest")) else { continue };
+        project.last_used = host::storage::get(manifest)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<Manifest>(&raw).ok())
+            .map_or(0, |manifest| manifest.last_used);
+    }
+    Ok(projects.into_values().collect())
 }
 
 /// Writes the index of a project to the storage, keeping the storage
@@ -440,26 +489,26 @@ fn persist(
     if project_bytes > budget {
         // The project does not fit: its stored keys are dropped, so the next
         // activation reads the jars again.
-        let mut projected = storage_bytes(KEY_PREFIX);
+        let mut projected = storage_bytes(KEY_PREFIX)?;
         let keys = old
             .artifacts
             .iter()
             .map(|artifact| artifact.key.clone())
-            .chain(std::iter::once(manifest_key))
+            .chain(std::iter::once(manifest_key.clone()))
             .chain(dropped.iter().cloned());
         for key in keys {
-            if let Ok(Some(value)) = host::storage::get(&key) {
+            if let Some(value) = host::storage::get(&key)? {
                 projected = projected.saturating_sub(key.len() + value.len());
             }
-            let _ = host::storage::delete(&key);
+            host::storage::delete(&key)?;
         }
         // The other projects may still fill the storage: the oldest ones go.
-        free_space(&mut projected, &manifest.root, budget);
+        free_space(&mut projected, &project_hash(&manifest.root), budget)?;
         return Ok(false);
     }
     // The storage must hold the new data.
-    let mut projected = projected_bytes(&writes, dropped);
-    free_space(&mut projected, &manifest.root, budget);
+    let mut projected = projected_bytes(&writes, dropped)?;
+    free_space(&mut projected, &project_hash(&manifest.root), budget)?;
     for (key, value) in writes {
         host::storage::set(&key, &value)?;
     }
@@ -471,23 +520,30 @@ fn persist(
 
 /// Drops the data of the least recently used projects until the storage
 /// fits in the budget. The project being written keeps its data.
-fn free_space(projected: &mut usize, keep: &str, budget: usize) {
-    let mut projects = stored_projects();
+///
+/// The storage that cannot be freed enough is an error: the caller writes
+/// nothing rather than more than the budget.
+fn free_space(projected: &mut usize, keep: &str, budget: usize) -> Result<(), Error> {
+    let mut projects = stored_projects()?;
     projects.sort_by_key(|project| project.last_used);
     for project in projects {
         if *projected <= budget {
             break;
         }
-        if project.root == keep {
+        if project.hash == keep {
             continue;
         }
         for key in project.keys {
-            if let Ok(Some(value)) = host::storage::get(&key) {
+            if let Some(value) = host::storage::get(&key)? {
                 *projected = projected.saturating_sub(key.len() + value.len());
             }
-            let _ = host::storage::delete(&key);
+            host::storage::delete(&key)?;
         }
     }
+    if *projected > budget {
+        return Err(Error::Failed(format!("the classpath index does not fit the budget of {budget} bytes")));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -787,5 +843,50 @@ mod tests {
         assert!(!keys().iter().any(|key| key.contains(&format!(":jar:{:016x}", hash("/m2/a.jar")))));
         // The failure is not silent.
         assert!(host.logs().iter().any(|(_, message)| message.contains("/m2/a.jar")));
+    }
+
+    #[test]
+    fn does_not_write_over_the_budget_when_an_old_manifest_is_corrupt() {
+        let host = MockHost::install();
+        two_jars(&host);
+        // An old project took the storage; its manifest cannot be read.
+        let old = project_hash("/old");
+        host::storage::set(&format!("{KEY_PREFIX}:{old}:manifest"), "not a manifest").unwrap();
+        host::storage::set(
+            &format!("{KEY_PREFIX}:{old}:jar:{:016x}", hash("/m2/old.jar")),
+            &"x".repeat(STORAGE_BUDGET - 64),
+        )
+        .unwrap();
+
+        let mut index = ClasspathIndex::default();
+        index.ensure(&project("/project"), &task(), false).unwrap();
+
+        // The storage stays inside the budget.
+        assert!(storage_bytes(KEY_PREFIX).unwrap() <= STORAGE_BUDGET);
+        // The data of the old project is gone: its keys are found without its
+        // manifest.
+        assert!(!keys().iter().any(|key| key.contains(&format!(":{old}:"))));
+        // The new project is indexed.
+        assert_eq!(index.find("/project", "com.acme.UserMapper", "findById").len(), 1);
+    }
+
+    #[test]
+    fn keeps_the_memory_only_index_when_the_task_is_cancelled() {
+        let host = MockHost::install();
+        two_jars(&host);
+        let mut index = ClasspathIndex::default();
+        // An index that does not fit the budget: it is only in the memory.
+        index.ensure_with(&project("/project"), &task(), false, 64, &read_jar).unwrap();
+        assert_eq!(index.find("/project", "com.acme.UserMapper", "findById").len(), 1);
+
+        // The task is cancelled before the scan starts.
+        let task = task();
+        host.cancel_tasks();
+        let error = index.ensure_with(&project("/project"), &task, false, 64, &read_jar).unwrap_err();
+        assert!(matches!(error, Error::Cancelled));
+
+        // The index in memory is still there.
+        assert_eq!(index.find("/project", "com.acme.UserMapper", "findById").len(), 1);
+        assert_eq!(index.find_class("/project", "com.acme.UserMapper").len(), 2);
     }
 }
