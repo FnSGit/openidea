@@ -16,7 +16,7 @@
 //! file does not spell out — is left alone rather than guessed.
 
 use openidea_plugin::Range;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::Named;
 use super::Positions;
@@ -862,27 +862,34 @@ pub fn parse_class(text: &str) -> JavaClass {
 
 /// The type of the variable `receiver` is declared with, if the file declares
 /// one: a field of the class or a local variable of one of its methods.
+///
+/// A name declared with more than one type is ambiguous — the caller cannot
+/// tell which declaration it is looking at — and reports no type at all.
 pub fn resolve_receiver_type(text: &str, receiver: &str) -> Option<String> {
     let toks = lex(text);
     let scan = scan(&toks);
     let (open, close) = scan.body?;
     let members = members(&toks, open, close);
-    let mut types: BTreeMap<String, String> = BTreeMap::new();
+    let mut types: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for member in &members {
         if call_paren(&toks, &member.header).is_some() {
             continue;
         }
         for var in declarators(&toks, &member.header) {
-            types.insert(var.name, var.ty);
+            types.entry(var.name).or_default().insert(var.ty);
         }
     }
     for member in &members {
         let Some((body_open, body_close)) = member.body else { continue };
         for var in locals(&toks, body_open + 1, body_close) {
-            types.insert(var.name, var.ty);
+            types.entry(var.name).or_default().insert(var.ty);
         }
     }
-    types.get(receiver).cloned()
+    let types = types.get(receiver)?;
+    if types.len() != 1 {
+        return None;
+    }
+    types.iter().next().cloned()
 }
 
 /// The statements the method named `method_name` calls.
@@ -1153,6 +1160,38 @@ public class OrderRepository {
 }
 "#;
         assert_eq!(resolve_receiver_type(source, "sqlSession").as_deref(), Some("SqlSession"));
+    }
+
+    #[test]
+    fn reports_no_type_for_an_ambiguous_receiver() {
+        let source = r#"public class MigrateStep {
+    private UserRepository repo;
+
+    public void migrate() {
+        OtherRepository repo = openOther();
+        repo.save();
+    }
+
+    public void refresh() {
+        repo.save();
+    }
+}
+"#;
+        assert_eq!(resolve_receiver_type(source, "repo"), None);
+    }
+
+    #[test]
+    fn reports_the_type_when_the_declarations_agree() {
+        let source = r#"public class MigrateStep {
+    private UserRepository repo;
+
+    public void migrate() {
+        UserRepository repo = openUser();
+        repo.save();
+    }
+}
+"#;
+        assert_eq!(resolve_receiver_type(source, "repo").as_deref(), Some("UserRepository"));
     }
 
     #[test]
