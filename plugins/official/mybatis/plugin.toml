@@ -8,7 +8,7 @@ change-notes = "0.5.0 — a repository method that names its statement in the me
 categories = ["frameworks"]
 engines.openidea = "^1.20"
 wasm = "dist/plugin.wasm"
-activation = ["on-language:java", "on-language:xml"]
+activation = ["on-language:java", "on-language:xml", "on-startup-finished"]
 
 [capabilities]
 required = ["project.read", "build.read"]

@@ -866,14 +866,16 @@ pub struct Navigator {
     host_calls: HostCalls,
 }
 
-/// How often the plugin looked for a file, read one and asked for its
-/// stamp.
+/// How often the plugin looked for a file, read one, asked for its stamp
+/// and resolved a statement.
 #[cfg(test)]
 #[derive(Default)]
 struct HostCalls {
     finds: usize,
     reads: usize,
     stats: usize,
+    /// The statements the plugin resolved.
+    statements: usize,
 }
 
 impl Navigator {
@@ -1053,6 +1055,10 @@ impl Navigator {
     /// A project that does not hold the statement at all asks the host's
     /// classpath index: a dependency jar may hold it.
     fn xml_for_statement(&mut self, project: &Project, namespace: &str, id: &str) -> Vec<(String, MapperXml, Range)> {
+        #[cfg(test)]
+        {
+            self.host_calls.statements += 1;
+        }
         // The XML named like the mapper: the project's file index answers it,
         // so the statement is found without the project-wide search.
         let mut files: Vec<(String, MapperXml)> = Vec::new();
@@ -1201,12 +1207,18 @@ impl Navigator {
 
     /// The links of a repository class and of the calls on one: the
     /// statements its methods name and the XML files that hold them.
-    fn repository_links(&mut self, doc: &Document) -> Vec<(Named, Location, String)> {
+    ///
+    /// `at` limits the answer to the names at that position: a provider
+    /// that answers one name does not resolve the others.
+    fn repository_links(&mut self, doc: &Document, at: Option<Position>) -> Vec<(Named, Location, String)> {
         let Some(project) = project_of(&doc.path) else { return Vec::new() };
         let mut out: Vec<(Named, Location, String)> = Vec::new();
         // The class's own methods: the statements they name.
         let class = java_repository::parse_class(&doc.text);
         for method in &class.methods {
+            if !wanted(&method.name, at) {
+                continue;
+            }
             for statement in &method.statements {
                 self.push_statement(&project, &method.name, statement, &mut out);
             }
@@ -1218,6 +1230,9 @@ impl Navigator {
         let mut sources: BTreeMap<String, Option<String>> = BTreeMap::new();
         let mut named: BTreeMap<(String, String), Vec<java_repository::StatementRef>> = BTreeMap::new();
         for call in java_repository::calls(&doc.text) {
+            if !wanted(&call.method, at) {
+                continue;
+            }
             let class = types
                 .entry(call.receiver.clone())
                 .or_insert_with(|| java_repository::resolve_receiver_class(&doc.text, &call.receiver))
@@ -1412,15 +1427,20 @@ impl Navigator {
     /// interface of the open projects, or the mapper class of the jars.
     ///
     /// The jar's path is not inside a project, so every open project is
-    /// asked for the interface's source.
-    fn jar_links(doc: &Document) -> Vec<(Named, Location, String)> {
+    /// asked for the interface's source. `at` limits the answer to the
+    /// names at that position.
+    fn jar_links(doc: &Document, at: Option<Position>) -> Vec<(Named, Location, String)> {
         let xml = parse_xml(&doc.text);
         let Some(ns) = xml.namespace.clone() else { return Vec::new() };
         let mut out: Vec<(Named, Location, String)> = Vec::new();
+        let mut interface_found = false;
         for project in host::projects().unwrap_or_default() {
             let Some((path, java)) = Self::java_for(&project, &ns.name) else { continue };
+            interface_found = true;
             let simple = ns.name.rsplit('.').next().unwrap_or(&ns.name).to_owned();
-            if let Some(decl) = &java.decl {
+            if let Some(decl) = &java.decl
+                && wanted(&ns, at)
+            {
                 out.push((
                     ns.clone(),
                     Location { path: path.clone(), range: decl.range },
@@ -1428,6 +1448,9 @@ impl Navigator {
                 ));
             }
             for statement in &xml.statements {
+                if !wanted(statement, at) {
+                    continue;
+                }
                 let Some((method, _)) = java.methods.iter().find(|(m, _)| m.name == statement.name) else { continue };
                 out.push((
                     statement.clone(),
@@ -1438,11 +1461,16 @@ impl Navigator {
         }
         // The mapper interface is in no open project: its class in the
         // dependency jars is the target.
-        if out.is_empty() {
+        if !interface_found {
             for location in class_targets(&ns.name) {
                 let file = location.path.rsplit(['/', '\\']).next().unwrap_or(&location.path).to_owned();
-                out.push((ns.clone(), location.clone(), file.clone()));
+                if wanted(&ns, at) {
+                    out.push((ns.clone(), location.clone(), file.clone()));
+                }
                 for statement in &xml.statements {
+                    if !wanted(statement, at) {
+                        continue;
+                    }
                     out.push((statement.clone(), location.clone(), file.clone()));
                 }
             }
@@ -1453,11 +1481,16 @@ impl Navigator {
     }
 
     /// Pairs of (name in this document, target location) for `doc`.
-    fn links(&mut self, doc: &Document) -> Vec<(Named, Location, String)> {
+    ///
+    /// `at` limits the answer to the names at that position: the provider
+    /// that answers one name (the definition) does not resolve the others,
+    /// so a file with a hundred of them is not read a hundred times for one
+    /// answer.
+    fn links(&mut self, doc: &Document, at: Option<Position>) -> Vec<(Named, Location, String)> {
         // A mapper XML of a dependency jar: the jar is not inside a project,
         // so the open projects are asked for the mapper.
         if doc.language == "xml" && jar_entry(&doc.path).is_some() {
-            return Self::jar_links(doc);
+            return Self::jar_links(doc, at);
         }
         let Some(project) = project_of(&doc.path) else { return Vec::new() };
         if doc.language == "xml" {
@@ -1471,14 +1504,16 @@ impl Navigator {
             let mut covered: BTreeSet<String> = BTreeSet::new();
             if let Some((path, java)) = &interface {
                 let simple = ns.name.rsplit('.').next().unwrap_or(&ns.name).to_owned();
-                if let Some(decl) = &java.decl {
+                if let Some(decl) = &java.decl
+                    && wanted(&ns, at)
+                {
                     out.push((
                         ns.clone(),
                         Location { path: path.clone(), range: decl.range },
                         format!("interface {simple}"),
                     ));
                 }
-                out.extend(xml.statements.iter().filter_map(|s| {
+                out.extend(xml.statements.iter().filter(|s| wanted(s, at)).filter_map(|s| {
                     let (m, _) = java.methods.iter().find(|(m, _)| m.name == s.name)?;
                     let tip = format!("{simple}.{}()", m.name);
                     Some((s.clone(), Location { path: path.clone(), range: m.range }, tip))
@@ -1490,8 +1525,13 @@ impl Navigator {
             if interface.is_none() {
                 for location in class_targets(&ns.name) {
                     let file = location.path.rsplit(['/', '\\']).next().unwrap_or(&location.path).to_owned();
-                    out.push((ns.clone(), location.clone(), file.clone()));
+                    if wanted(&ns, at) {
+                        out.push((ns.clone(), location.clone(), file.clone()));
+                    }
                     for statement in &xml.statements {
+                        if !wanted(statement, at) {
+                            continue;
+                        }
                         out.push((statement.clone(), location.clone(), file.clone()));
                     }
                 }
@@ -1499,11 +1539,17 @@ impl Navigator {
             // resultMap / sql references resolve even when the interface is missing.
             self.other_mappers.clear();
             for r in xml.result_map_refs.iter().chain(xml.extends_refs.iter()) {
+                if !wanted(r, at) {
+                    continue;
+                }
                 if let Some(target) = self.anchor_target(&project, doc, &xml, &ns.name, &r.name, false) {
                     out.push((r.clone(), target, format!("resultMap {}", r.name)));
                 }
             }
             for r in &xml.include_refs {
+                if !wanted(r, at) {
+                    continue;
+                }
                 if let Some(target) = self.anchor_target(&project, doc, &xml, &ns.name, &r.name, true) {
                     out.push((r.clone(), target, format!("sql {}", r.name)));
                 }
@@ -1514,6 +1560,7 @@ impl Navigator {
             let ids: Vec<String> = xml
                 .statements
                 .iter()
+                .filter(|s| wanted(s, at))
                 .map(|s| s.name.clone())
                 .filter(|id| !id.is_empty() && !covered.contains(id))
                 .collect();
@@ -1530,7 +1577,7 @@ impl Navigator {
             out.sort_by_key(|a| a.0.range.start);
             out
         } else {
-            let mut out = self.repository_links(doc);
+            let mut out = self.repository_links(doc, at);
             let java = parse_java(&doc.text);
             let Some(name) = java.name.clone() else { return out };
             let simple = name.rsplit('.').next().unwrap_or(&name).to_owned();
@@ -1539,6 +1586,9 @@ impl Navigator {
             // pure-annotation mappers.
             let xml = self.xml_for(&project, &name);
             for r in &java.result_refs {
+                if !wanted(&r.name, at) {
+                    continue;
+                }
                 if let Some((method, def)) = java.result_ids.iter().find(|(_, d)| d.name == r.name.name) {
                     let (m, _) = &java.methods[*method];
                     out.push((
@@ -1562,6 +1612,9 @@ impl Navigator {
             if let Some((path, xml)) = &xml {
                 let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
                 for (m, _) in &java.methods {
+                    if !wanted(m, at) {
+                        continue;
+                    }
                     let Some(s) = xml.statements.iter().find(|s| s.name == m.name) else { continue };
                     covered.insert(m.name.as_str());
                     out.push((
@@ -1580,7 +1633,7 @@ impl Navigator {
                     for (path, xml) in Self::classpath_mappers(&project, &name) {
                         let file = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
                         for (m, _) in &java.methods {
-                            if !missing.contains(&m.name.as_str()) {
+                            if !wanted(m, at) || !missing.contains(&m.name.as_str()) {
                                 continue;
                             }
                             let Some(s) = xml.statements.iter().find(|s| s.name == m.name) else { continue };
@@ -1602,10 +1655,15 @@ fn contains(r: Range, p: Position) -> bool {
     r.start <= p && p <= r.end
 }
 
+/// Whether the name is one the answer is limited to: `at` is the position
+/// the caller asks about (None: every name).
+fn wanted(name: &Named, at: Option<Position>) -> bool {
+    at.is_none_or(|at| contains(name.range, at))
+}
 impl Providers for Navigator {
     fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
         let icon = if doc.language == "xml" { "implementing" } else { "implemented" };
-        self.links(doc)
+        self.links(doc, None)
             .into_iter()
             .map(|(n, target, tip)| LineMarker {
                 line: n.range.start.line,
@@ -1617,8 +1675,9 @@ impl Providers for Navigator {
     }
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
-        let mut out: Vec<Location> =
-            self.links(doc).into_iter().filter(|(n, ..)| contains(n.range, at)).map(|(_, l, _)| l).collect();
+        // Only the name under the cursor is resolved: the links of the whole
+        // document would read the project's files for every name in it.
+        let mut out: Vec<Location> = self.links(doc, Some(at)).into_iter().map(|(_, l, _)| l).collect();
         // `#{…}` / `${…}` in an annotation's SQL: the method's `@Param` or
         // parameter. Needs no XML: pure-annotation mappers work too. A dotted
         // path (`#{user.name}`) resolves by its first segment.
@@ -3246,11 +3305,9 @@ mod tests {
         assert_eq!(searches.get(), 0, "the file names find the XML: the project is not searched");
     }
 
-    /// A repository with a hundred methods, each naming a statement: the
-    /// mapper XML is found and read once, not once per method — a file with
-    /// a hundred of them must not read the project's files a hundred times.
-    #[test]
-    fn a_hundred_repository_methods_read_the_mapper_xml_once() {
+    /// A repository with a hundred methods, each naming a statement, and the
+    /// mapper XML with the hundred statements.
+    fn hundred_methods() -> (String, String) {
         let mut java = String::from(concat!(
             "package cn.com.uccb.isp.repository;\n",
             "\n",
@@ -3273,6 +3330,15 @@ mod tests {
         }
         java.push_str("}\n");
         xml.push_str("</mapper>\n");
+        (java, xml)
+    }
+
+    /// A repository with a hundred methods, each naming a statement: the
+    /// mapper XML is found and read once, not once per method — a file with
+    /// a hundred of them must not read the project's files a hundred times.
+    #[test]
+    fn a_hundred_repository_methods_read_the_mapper_xml_once() {
+        let (java, xml) = hundred_methods();
         let host = MockHost::install();
         host.add_file("src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java", &java);
         host.add_file("src/main/resources/mapper/IspSignBusiInfoMapper_ext.xml", &xml);
@@ -3286,6 +3352,31 @@ mod tests {
         assert_eq!(n.host_calls.finds, 1, "the file names are asked once for the namespace");
         assert_eq!(n.host_calls.stats, 1, "the file is asked about once for the whole call");
         assert_eq!(n.host_calls.reads, 1, "the mapper XML is read once");
+    }
+
+    /// The definition under the cursor resolves only that statement: a
+    /// repository with a hundred methods must not resolve all of them to
+    /// answer one.
+    #[test]
+    fn the_definition_resolves_only_the_statement_under_the_cursor() {
+        let (java, xml) = hundred_methods();
+        let host = MockHost::install();
+        host.add_file("src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java", &java);
+        host.add_file("src/main/resources/mapper/IspSignBusiInfoMapper_ext.xml", &xml);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let path = "/project/src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java";
+        let document = doc(path, "java", &java);
+        // The definition of the fiftieth method.
+        let line = java.lines().position(|l| l.contains("public void update49")).unwrap() as u32;
+        let at = Position::new(line, column(&java, line, "update49"));
+        let to = n.definition(&document, at);
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert!(to[0].path.ends_with("IspSignBusiInfoMapper_ext.xml"), "{to:?}");
+        assert_eq!(
+            n.host_calls.statements, 1,
+            "only the statement under the cursor is resolved, not the hundred of the file"
+        );
     }
 
     /// The parsed XML is kept for a short while: the file is not asked
