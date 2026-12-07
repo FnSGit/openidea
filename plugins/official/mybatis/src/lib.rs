@@ -43,7 +43,17 @@ const MAX_CLASSPATH_MATCHES: u32 = 512;
 const MAX_CLASSPATH_ENTRIES: u32 = 10_000;
 /// The entries of a jar that are mapper XMLs.
 const ENTRY_GLOB: &str = "**/*.xml";
+/// The parsed XMLs kept at once (the least used one is dropped).
+const MAX_PARSED_XML: usize = 64;
 const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
+
+/// The size and the modification time of a file: what says whether its
+/// content changed since it was read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    size: u64,
+    modified: Option<u64>,
+}
 
 /// A named thing and where its name is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -809,32 +819,6 @@ fn class_targets(namespace: &str) -> Vec<Location> {
     out
 }
 
-/// The XML files of the project that may map `namespace`: the ones named
-/// like the mapper (`UserMapper.xml`, `UserMapper_ext.xml`) or, when they
-/// name nothing, like the type (`IspSignBusiInfo.xml`).
-///
-/// The names are the fast path: the project's file index answers them
-/// without reading the project's files, so a mapper XML is found without
-/// the project-wide search — that search reads every XML file of the
-/// project and outlasts an editor call's deadline in a large one. The
-/// names are a guess, so the caller reads the files and passes over the
-/// ones that do not map the namespace.
-fn named_mapper_paths(project: &Project, namespace: &str) -> Vec<String> {
-    let simple = namespace.rsplit('.').next().unwrap_or(namespace);
-    // A Java name only: anything else would be read as a glob.
-    if simple.is_empty() || !simple.chars().all(ident) {
-        return Vec::new();
-    }
-    let mut paths = Vec::new();
-    for glob in [format!("**/{simple}Mapper*.xml"), format!("**/{simple}*.xml")] {
-        paths = project.find_files(&glob, MAX_MAPPERS).unwrap_or_default();
-        if !paths.is_empty() {
-            break;
-        }
-    }
-    paths
-}
-
 /// The repository methods naming a statement: the method's name and where it
 /// is declared.
 type RepoMethods = Vec<(String, Location)>;
@@ -848,11 +832,118 @@ pub struct Navigator {
     /// project root → namespace → the project's XML files the namespace
     /// search finds (the ones that may hold the namespace).
     xml_candidates: BTreeMap<String, BTreeMap<String, (Instant, Vec<String>)>>,
+    /// project root → namespace → the project's XML files the file names
+    /// find (the ones that may hold the namespace).
+    mapper_paths: BTreeMap<String, BTreeMap<String, (Instant, Vec<String>)>>,
     /// project root → statement key → the repository methods naming it.
     repo_methods: BTreeMap<String, BTreeMap<String, (Instant, RepoMethods)>>,
+    /// The parsed XML of a file, by its path: the stamp says whether the
+    /// file changed since it was read, the use counter says which one to
+    /// drop when too many are kept.
+    parsed_xml: BTreeMap<String, (u64, FileStamp, MapperXml)>,
+    /// The use counter of the parsed XMLs.
+    uses: u64,
+    /// How often the plugin looked for a file and read one (the tests watch
+    /// them: a mapper's statements must not look again and again).
+    #[cfg(test)]
+    host_calls: HostCalls,
+}
+
+/// How often the plugin looked for a file, read one and asked for its
+/// stamp.
+#[cfg(test)]
+#[derive(Default)]
+struct HostCalls {
+    finds: usize,
+    reads: usize,
+    stats: usize,
 }
 
 impl Navigator {
+    /// The XML files of the project that may map `namespace`: the ones named
+    /// like the mapper (`UserMapper.xml`, `UserMapper_ext.xml`) or, when they
+    /// name nothing, like the type (`IspSignBusiInfo.xml`).
+    ///
+    /// The names are the fast path: the project's file index answers them
+    /// without reading the project's files, so a mapper XML is found without
+    /// the project-wide search — that search reads every XML file of the
+    /// project and outlasts an editor call's deadline in a large one. The
+    /// names are a guess, so the caller reads the files and passes over the
+    /// ones that do not map the namespace.
+    ///
+    /// The answer is kept for [`INDEX_TTL`]: the statements of one mapper
+    /// share it, so a file with a hundred of them asks the index once.
+    fn named_mapper_paths(&mut self, project: &Project, namespace: &str) -> Vec<String> {
+        let Ok(root) = project.root() else { return Vec::new() };
+        if let Some((at, paths)) = self.mapper_paths.get(&root).and_then(|m| m.get(namespace))
+            && at.elapsed() < INDEX_TTL
+        {
+            return paths.clone();
+        }
+        let simple = namespace.rsplit('.').next().unwrap_or(namespace);
+        // A Java name only: anything else would be read as a glob.
+        let mut paths = Vec::new();
+        if !simple.is_empty() && simple.chars().all(ident) {
+            #[cfg(test)]
+            {
+                self.host_calls.finds += 1;
+            }
+            for glob in [format!("**/{simple}Mapper*.xml"), format!("**/{simple}*.xml")] {
+                paths = project.find_files(&glob, MAX_MAPPERS).unwrap_or_default();
+                if !paths.is_empty() {
+                    break;
+                }
+            }
+        }
+        let index = self.mapper_paths.entry(root).or_default();
+        if index.len() >= MAX_INDEXED {
+            index.retain(|_, (at, _)| at.elapsed() < INDEX_TTL);
+        }
+        index.insert(namespace.to_owned(), (Instant::now(), paths.clone()));
+        paths
+    }
+
+    /// The XML of `path`, parsed: the file is read once and its parse kept
+    /// while the file does not change, so the statements of one mapper do not
+    /// read and parse the same file again and again.
+    fn read_mapper(&mut self, project: &Project, path: &str) -> Option<MapperXml> {
+        #[cfg(test)]
+        {
+            self.host_calls.stats += 1;
+        }
+        let stamp = project.stat(path).ok().map(|s| FileStamp { size: s.size, modified: s.modified });
+        if let Some(stamp) = stamp
+            && let Some((_, cached, xml)) = self.parsed_xml.get(path)
+            && *cached == stamp
+        {
+            let xml = xml.clone();
+            self.uses += 1;
+            let use_id = self.uses;
+            if let Some(entry) = self.parsed_xml.get_mut(path) {
+                entry.0 = use_id;
+            }
+            return Some(xml);
+        }
+        #[cfg(test)]
+        {
+            self.host_calls.reads += 1;
+        }
+        let text = project.read_file(path).ok()?;
+        let xml = parse_xml(&text);
+        if let Some(stamp) = stamp {
+            self.uses += 1;
+            let use_id = self.uses;
+            self.parsed_xml.insert(path.to_owned(), (use_id, stamp, xml.clone()));
+            if self.parsed_xml.len() > MAX_PARSED_XML {
+                let oldest =
+                    self.parsed_xml.iter().min_by_key(|(_, (use_id, _, _))| *use_id).map(|(path, _)| path.clone());
+                if let Some(oldest) = oldest {
+                    self.parsed_xml.remove(&oldest);
+                }
+            }
+        }
+        Some(xml)
+    }
     /// The XML mapping `namespace`: the cached path while it still maps it
     /// (reading it tells), else the XML named like the interface
     /// (`UserMapper.xml`, which the project index answers), else a search for
@@ -861,29 +952,39 @@ impl Navigator {
     /// resort, and only a miss is looked up again after [`INDEX_TTL`].
     fn xml_for(&mut self, project: &Project, namespace: &str) -> Option<(String, MapperXml)> {
         let root = project.root().ok()?;
-        let read = |path: &str| {
-            let xml = parse_xml(&project.read_file(path).ok()?);
-            xml.namespace.as_ref().is_some_and(|n| n.name == namespace).then_some(xml)
-        };
         match self.xml_index.get(&root).and_then(|m| m.get(namespace)) {
             Some((_, Some(path))) => {
-                if let Some(xml) = read(path) {
-                    return Some((path.clone(), xml));
+                let path = path.clone();
+                if let Some(xml) = self.read_mapper(project, &path)
+                    && xml.namespace.as_ref().is_some_and(|n| n.name == namespace)
+                {
+                    return Some((path, xml));
                 }
             }
             Some((at, None)) if at.elapsed() < INDEX_TTL => return None,
             _ => {}
         }
         // The XML named like the mapper: the project's file index answers it.
-        let mut hit = named_mapper_paths(project, namespace).into_iter().find_map(|path| {
-            let xml = read(&path)?;
-            Some((path, xml))
-        });
+        let mut hit = None;
+        for path in self.named_mapper_paths(project, namespace) {
+            let Some(xml) = self.read_mapper(project, &path) else { continue };
+            if xml.namespace.as_ref().is_some_and(|n| n.name == namespace) {
+                hit = Some((path, xml));
+                break;
+            }
+        }
         if hit.is_none() {
             let found = project.search_text(&namespace_query(namespace), MAX_MAPPERS).ok()?;
             let mut paths: Vec<&str> = found.matches.iter().map(|m| m.location.path.as_str()).collect();
             paths.dedup();
-            hit = paths.into_iter().find_map(|path| Some((path.to_owned(), read(path)?)));
+            for path in paths {
+                let path = path.to_owned();
+                let Some(xml) = self.read_mapper(project, &path) else { continue };
+                if xml.namespace.as_ref().is_some_and(|n| n.name == namespace) {
+                    hit = Some((path, xml));
+                    break;
+                }
+            }
         }
         let index = self.xml_index.entry(root).or_default();
         if index.len() >= MAX_INDEXED {
@@ -920,9 +1021,8 @@ impl Navigator {
         // The XML named like the mapper: the project's file index answers it,
         // so the statement is found without the project-wide search.
         let mut files: Vec<(String, MapperXml)> = Vec::new();
-        for path in named_mapper_paths(project, namespace) {
-            let Ok(text) = project.read_file(&path) else { continue };
-            let xml = parse_xml(&text);
+        for path in self.named_mapper_paths(project, namespace) {
+            let Some(xml) = self.read_mapper(project, &path) else { continue };
             if xml.namespace.as_ref().is_some_and(|n| n.name == namespace) {
                 files.push((path, xml));
             }
@@ -938,9 +1038,8 @@ impl Navigator {
                 if files.iter().any(|(p, _)| p == &path) {
                     continue;
                 }
-                if let Ok(text) = project.read_file(&path) {
-                    files.push((path, parse_xml(&text)));
-                }
+                let Some(xml) = self.read_mapper(project, &path) else { continue };
+                files.push((path, xml));
             }
         }
         let mut out: Vec<(String, MapperXml, Range)> = files
@@ -3110,5 +3209,44 @@ mod tests {
         let target = markers[0].target.as_ref().unwrap();
         assert!(target.path.ends_with("IspSignBusiInfoMapper_ext.xml"), "{target:?}");
         assert_eq!(searches.get(), 0, "the file names find the XML: the project is not searched");
+    }
+
+    /// A repository with a hundred methods, each naming a statement: the
+    /// mapper XML is found and read once, not once per method — a file with
+    /// a hundred of them must not read the project's files a hundred times.
+    #[test]
+    fn a_hundred_repository_methods_read_the_mapper_xml_once() {
+        let mut java = String::from(concat!(
+            "package cn.com.uccb.isp.repository;\n",
+            "\n",
+            "import com.dcits.cisp.entity.IspSignBusiInfo;\n",
+            "\n",
+            "public class IspSignBusiInfoRepository {\n",
+            "    private DaoSupport daoSupport;\n",
+            "\n"
+        ));
+        let mut xml = String::from(concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<mapper namespace=\"com.dcits.cisp.entity.IspSignBusiInfo\">\n"
+        ));
+        for i in 0..100 {
+            java.push_str(&format!(
+                "    public void update{i}(IspSignBusiInfo info) {{\n        \
+                 daoSupport.update(IspSignBusiInfo.class.getName().concat(\".update{i}\"), info);\n    }}\n\n"
+            ));
+            xml.push_str(&format!("  <update id=\"update{i}\">\n    update t set a = 1\n  </update>\n"));
+        }
+        java.push_str("}\n");
+        xml.push_str("</mapper>\n");
+        let host = MockHost::install();
+        host.add_file("src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java", &java);
+        host.add_file("src/main/resources/mapper/IspSignBusiInfoMapper_ext.xml", &xml);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let path = "/project/src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java";
+        let markers = n.line_markers(&doc(path, "java", &java));
+        assert_eq!(markers.len(), 100, "every method names a statement");
+        assert_eq!(n.host_calls.finds, 1, "the file names are asked once for the namespace");
+        assert_eq!(n.host_calls.reads, 1, "the mapper XML is read once");
     }
 }
