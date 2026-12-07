@@ -809,6 +809,32 @@ fn class_targets(namespace: &str) -> Vec<Location> {
     out
 }
 
+/// The XML files of the project that may map `namespace`: the ones named
+/// like the mapper (`UserMapper.xml`, `UserMapper_ext.xml`) or, when they
+/// name nothing, like the type (`IspSignBusiInfo.xml`).
+///
+/// The names are the fast path: the project's file index answers them
+/// without reading the project's files, so a mapper XML is found without
+/// the project-wide search — that search reads every XML file of the
+/// project and outlasts an editor call's deadline in a large one. The
+/// names are a guess, so the caller reads the files and passes over the
+/// ones that do not map the namespace.
+fn named_mapper_paths(project: &Project, namespace: &str) -> Vec<String> {
+    let simple = namespace.rsplit('.').next().unwrap_or(namespace);
+    // A Java name only: anything else would be read as a glob.
+    if simple.is_empty() || !simple.chars().all(ident) {
+        return Vec::new();
+    }
+    let mut paths = Vec::new();
+    for glob in [format!("**/{simple}Mapper*.xml"), format!("**/{simple}*.xml")] {
+        paths = project.find_files(&glob, MAX_MAPPERS).unwrap_or_default();
+        if !paths.is_empty() {
+            break;
+        }
+    }
+    paths
+}
+
 /// The repository methods naming a statement: the method's name and where it
 /// is declared.
 type RepoMethods = Vec<(String, Location)>;
@@ -848,14 +874,8 @@ impl Navigator {
             Some((at, None)) if at.elapsed() < INDEX_TTL => return None,
             _ => {}
         }
-        let simple = namespace.rsplit('.').next().unwrap_or(namespace);
-        // A Java name only: anything else would be read as a glob.
-        let named = if !simple.is_empty() && simple.chars().all(ident) {
-            project.find_files(&format!("**/{simple}.xml"), MAX_MAPPERS).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let mut hit = named.into_iter().find_map(|path| {
+        // The XML named like the mapper: the project's file index answers it.
+        let mut hit = named_mapper_paths(project, namespace).into_iter().find_map(|path| {
             let xml = read(&path)?;
             Some((path, xml))
         });
@@ -897,14 +917,14 @@ impl Navigator {
     /// A project that does not hold the statement at all asks the host's
     /// classpath index: a dependency jar may hold it.
     fn xml_for_statement(&mut self, project: &Project, namespace: &str, id: &str) -> Vec<(String, MapperXml, Range)> {
+        // The XML named like the mapper: the project's file index answers it,
+        // so the statement is found without the project-wide search.
         let mut files: Vec<(String, MapperXml)> = Vec::new();
-        let simple = namespace.rsplit('.').next().unwrap_or(namespace);
-        // A Java name only: anything else would be read as a glob.
-        if !simple.is_empty() && simple.chars().all(ident) {
-            for path in project.find_files(&format!("**/{simple}.xml"), MAX_MAPPERS).unwrap_or_default() {
-                if let Ok(text) = project.read_file(&path) {
-                    files.push((path, parse_xml(&text)));
-                }
+        for path in named_mapper_paths(project, namespace) {
+            let Ok(text) = project.read_file(&path) else { continue };
+            let xml = parse_xml(&text);
+            if xml.namespace.as_ref().is_some_and(|n| n.name == namespace) {
+                files.push((path, xml));
             }
         }
         let holds = |files: &[(String, MapperXml)]| {
@@ -3038,5 +3058,57 @@ mod tests {
         let to = n.definition(&xml, Position::new(2, column(JAR_XML, 2, "selectById")));
         assert_eq!(to.len(), 1, "{to:?}");
         assert_eq!(to[0].path, "/m2/model.jar!/com/acme/UserMapper.class");
+    }
+
+    /// The mapper XML of the business module is named with a suffix
+    /// (`IspSignBusiInfoMapper_ext.xml`): the file names find it, so the
+    /// project is not searched — the search reads every XML file of the
+    /// project and outlasts an editor call's deadline in a large one.
+    #[test]
+    fn the_mapper_xml_named_with_a_suffix_is_found_without_a_search() {
+        let host = MockHost::install();
+        host.add_file(
+            "uccb-isp-application-business/src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java",
+            REPOSITORY_JAVA,
+        );
+        // The batch module's stub: the same namespace, without the statement.
+        host.add_file("uccb-isp-application-batch/src/main/resources/mapper/IspSignBusiInfoMapper.xml", STUB_XML);
+        // The business module's mapper: the statement, in a file named with a suffix.
+        host.add_file(
+            "uccb-isp-application-business/src/main/resources/mapper/IspSignBusiInfoMapper_ext.xml",
+            BUSINESS_XML,
+        );
+        host.add_file("pom.xml", "<project/>");
+        let searches = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = searches.clone();
+        host.on_search(move |query, _| {
+            count.set(count.get() + 1);
+            // The search would find the business module's mapper.
+            let mut matches = Vec::new();
+            if query.include.first().map(String::as_str) != Some("**/*.xml") {
+                return Ok(TextSearch { matches, limit_hit: false });
+            }
+            let namespace = query.pattern.split(r#"["']"#).nth(1).unwrap_or_default().replace('\\', "");
+            for (path, text) in [(BUSINESS_XML_PATH, BUSINESS_XML), (STUB_XML_PATH, STUB_XML)] {
+                if !text.contains(&format!("namespace=\"{namespace}\"")) {
+                    continue;
+                }
+                matches.push(TextMatch {
+                    location: Location {
+                        path: path.into(),
+                        range: Range::new(Position::new(1, 0), Position::new(1, 0)),
+                    },
+                    line: String::new(),
+                });
+            }
+            Ok(TextSearch { matches, limit_hit: false })
+        });
+        let mut n = Navigator::default();
+        let repository = doc(REPOSITORY_PATH, "java", REPOSITORY_JAVA);
+        let markers = n.line_markers(&repository);
+        assert_eq!(markers.len(), 1, "{markers:?}");
+        let target = markers[0].target.as_ref().unwrap();
+        assert!(target.path.ends_with("IspSignBusiInfoMapper_ext.xml"), "{target:?}");
+        assert_eq!(searches.get(), 0, "the file names find the XML: the project is not searched");
     }
 }
