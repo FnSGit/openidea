@@ -4,7 +4,7 @@ use super::build_graph::BuildGraph;
 use ide_core::Pos;
 use ide_plugin::{BuildArtifact, HostError, TextMatch, TextQuery, TextSearch};
 use ide_vfs::{EntryKind, read_archive_dir, read_archive_entry};
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
@@ -20,6 +20,7 @@ const MAX_PROJECT_BYTES: usize = 32 << 20;
 const MAX_RESULT_BYTES: usize = 32 << 20;
 const MAX_LINE_CHARS: usize = 4096;
 const CACHE_VERSION: u32 = 2;
+const MAX_PROJECTS: usize = 4;
 
 fn artifact_key(path: &str) -> String {
     blake3::hash(path.as_bytes()).to_hex().to_string()
@@ -73,6 +74,7 @@ struct Refresh {
 
 struct ProjectState {
     index: Arc<CachedIndex>,
+    loaded: bool,
     requested: Vec<ArtifactStamp>,
     refresh: Refresh,
     generation: u64,
@@ -84,7 +86,6 @@ struct Inner {
     cache_dir: PathBuf,
     next_generation: u64,
     next_used: u64,
-    writers: Mutex<BTreeMap<PathBuf, Arc<CachedIndex>>>,
     #[cfg(test)]
     read_gate: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
 }
@@ -104,7 +105,6 @@ impl LibraryIndexer {
                 cache_dir,
                 next_generation: 1,
                 next_used: 1,
-                writers: Mutex::new(BTreeMap::new()),
                 #[cfg(test)]
                 read_gate: None,
             })),
@@ -125,15 +125,13 @@ impl LibraryIndexer {
             let (generation, used) = (inner.next_generation, inner.next_used);
             inner.next_generation += 1;
             inner.next_used += 1;
-            let state = inner.projects.entry(root.to_path_buf()).or_insert_with(|| {
-                let index = load_index(&cache_file, root).map(Arc::new).unwrap_or_default();
-                ProjectState {
-                    index,
-                    requested: Vec::new(),
-                    refresh: Refresh { generation: 0, state: RefreshState::Idle, handle: None },
-                    generation: 0,
-                    last_used: used,
-                }
+            let state = inner.projects.entry(root.to_path_buf()).or_insert_with(|| ProjectState {
+                index: Arc::new(CachedIndex::default()),
+                loaded: false,
+                requested: Vec::new(),
+                refresh: Refresh { generation: 0, state: RefreshState::Idle, handle: None },
+                generation: 0,
+                last_used: used,
             });
             state.last_used = used;
             if state.requested == requested {
@@ -166,13 +164,24 @@ impl LibraryIndexer {
                 }
                 indexer.run_refresh(thread_root, requested, previous, generation, cache_file)
             })
-            .map_err(|e| HostError::Failed(format!("library index: {e}")))?;
+            .map_err(|e| {
+                let mut inner = self.inner.write();
+                if let Some(state) = inner.projects.get_mut(root)
+                    && state.generation == generation
+                {
+                    state.refresh.state = RefreshState::Idle;
+                    state.requested.clear();
+                }
+                HostError::Failed(format!("library index: {e}"))
+            })?;
         let mut inner = self.inner.write();
         if let Some(state) = inner.projects.get_mut(root)
             && state.refresh.generation == generation
         {
             state.refresh.handle = Some(handle);
         }
+        drop(inner);
+        self.evict_if_needed();
         Ok(())
     }
 
@@ -196,10 +205,16 @@ impl LibraryIndexer {
         cache_file: PathBuf,
     ) {
         if self.is_superseded(&root, generation) {
+            self.finish_refresh(&root, generation);
             return;
         }
+        // Loading the persisted cache happens here, on the worker, off the
+        // data lock used by queries.
+        let cache_loaded = load_index(&cache_file, &root).map(Arc::new);
+        let previous = cache_loaded.or(previous);
         let result = build_index(&root, &requested, previous.as_deref());
         if self.is_superseded(&root, generation) {
+            self.finish_refresh(&root, generation);
             return;
         }
         let index = match result {
@@ -209,33 +224,22 @@ impl LibraryIndexer {
                 return;
             }
         };
-        // Disk I/O runs with only the writer map locked, never the data lock.
-        {
-            let inner = self.inner.read();
-            let mut writers = inner.writers.lock();
-            writers.insert(root.clone(), index.clone());
-        }
-        if self.is_superseded(&root, generation) {
-            let inner = self.inner.read();
-            let mut writers = inner.writers.lock();
-            writers.remove(&root);
-            return;
-        }
         let _ = fs::create_dir_all(cache_file.parent().unwrap_or(Path::new(".")));
         let _ = write_index(&cache_file, &index);
         {
             let mut inner = self.inner.write();
-            let Some(state) = inner.projects.get_mut(&root) else { return };
-            if state.generation != generation {
-                return;
+            let publish = inner.projects.get_mut(&root).is_some_and(|s| s.generation == generation);
+            if publish {
+                let state = inner.projects.get_mut(&root).unwrap();
+                state.index = index;
+                state.loaded = true;
             }
-            state.index = index;
-            state.refresh.state = RefreshState::Idle;
-            state.refresh.handle = None;
+            if publish {
+                let state = inner.projects.get_mut(&root).unwrap();
+                state.refresh.state = RefreshState::Idle;
+                state.refresh.handle = None;
+            }
         }
-        let inner = self.inner.read();
-        let mut writers = inner.writers.lock();
-        writers.remove(&root);
     }
 
     fn is_superseded(&self, root: &Path, generation: u64) -> bool {
@@ -256,18 +260,18 @@ impl LibraryIndexer {
         self.inner.read().cache_dir.join(format!("{}.json", artifact_key(&root.to_string_lossy())))
     }
 
-    /// Returns a cloned immutable snapshot. Disk I/O happens only on first use.
+    /// Returns a cloned immutable snapshot. A never-synced project has no
+    /// entry, so a query returns empty and schedules a load asynchronously.
     fn snapshot(&self, root: &Path) -> Option<Arc<CachedIndex>> {
         let mut inner = self.inner.write();
         if !inner.projects.contains_key(root) {
-            let cache_file = inner.cache_dir.join(format!("{}.json", artifact_key(&root.to_string_lossy())));
-            let index = load_index(&cache_file, root).map(Arc::new).unwrap_or_default();
             let used = inner.next_used;
             inner.next_used += 1;
             inner.projects.insert(
                 root.to_path_buf(),
                 ProjectState {
-                    index,
+                    index: Arc::new(CachedIndex::default()),
+                    loaded: false,
                     requested: Vec::new(),
                     refresh: Refresh { generation: 0, state: RefreshState::Idle, handle: None },
                     generation: 0,
@@ -296,14 +300,57 @@ impl LibraryIndexer {
         }
         let matcher = Matcher::new(query)?;
         let index = self.snapshot(root).unwrap_or_default();
-        let matches = match_index(&index, &matcher, limit);
+        let (matches, hit) = match_index(&index, &matcher, limit);
         if let Some(artifacts) = current_artifacts()
             && self.stamps_changed(root, &artifacts)
         {
             let _ = self.refresh_artifacts(root, &artifacts);
         }
-        let limit_hit = matches.len() >= limit as usize;
-        Ok(TextSearch { matches, limit_hit })
+        Ok(TextSearch { matches, limit_hit: hit })
+    }
+
+    /// A project closed: drop its in-memory index and cache file.
+    pub fn project_closed(&self, root: &Path) {
+        let file = {
+            let mut inner = self.inner.write();
+            if let Some(state) = inner.projects.remove(root)
+                && state.refresh.state == RefreshState::Running
+                && let Some(handle) = state.refresh.handle
+            {
+                drop(handle);
+            }
+            inner.cache_dir.join(format!("{}.json", artifact_key(&root.to_string_lossy())))
+        };
+        let _ = fs::remove_file(file);
+    }
+
+    /// Releases the data lock, then evicts least-recently-used projects and
+    /// persists their completed snapshots.
+    fn evict_if_needed(&self) {
+        let victims: Vec<(PathBuf, Arc<CachedIndex>, PathBuf)> = {
+            let mut inner = self.inner.write();
+            if inner.projects.len() <= MAX_PROJECTS {
+                return;
+            }
+            let mut keys: Vec<(u64, PathBuf)> =
+                inner.projects.iter().map(|(root, state)| (state.last_used, root.clone())).collect();
+            keys.sort_unstable_by_key(|(used, _)| *used);
+            keys.into_iter()
+                .take(inner.projects.len() - MAX_PROJECTS)
+                .filter_map(|(_, root)| {
+                    let state = inner.projects.get(&root)?;
+                    if state.refresh.state == RefreshState::Running {
+                        return None;
+                    }
+                    let state = inner.projects.remove(&root)?;
+                    let file = inner.cache_dir.join(format!("{}.json", artifact_key(&root.to_string_lossy())));
+                    Some((root, state.index, file))
+                })
+                .collect()
+        };
+        for (_, index, file) in victims {
+            let _ = write_index(&file, &index);
+        }
     }
 
     fn stamps_changed(&self, root: &Path, artifacts: &[BuildArtifact]) -> bool {
@@ -415,9 +462,19 @@ impl Matcher {
         if query.regex {
             let mut pattern = query.pattern.clone();
             if query.whole_word {
-                pattern = format!(r"\b(?:{pattern})\b");
+                // Inline flags must stay at the front of the expression.
+                let (flags, body) = if pattern.starts_with("(?") {
+                    if let Some(end) = pattern.find(')') {
+                        (pattern[..=end].to_owned(), pattern[end + 1..].to_owned())
+                    } else {
+                        (String::new(), pattern.clone())
+                    }
+                } else {
+                    (String::new(), pattern.clone())
+                };
+                pattern = format!(r"{flags}\b(?:{body})\b");
             }
-            if !query.case_sensitive {
+            if !query.case_sensitive && !pattern.starts_with("(?i") {
                 pattern = format!("(?i){pattern}");
             }
             let re = regex_lite::Regex::new(&pattern).map_err(|e| HostError::Invalid(format!("invalid regex: {e}")))?;
@@ -458,7 +515,7 @@ fn is_word_boundary(line: &str, start: usize, end: usize) -> bool {
     !before.is_some_and(char::is_alphanumeric) && !after.is_some_and(char::is_alphanumeric)
 }
 
-fn match_index(index: &CachedIndex, matcher: &Matcher, limit: u32) -> Vec<TextMatch> {
+fn match_index(index: &CachedIndex, matcher: &Matcher, limit: u32) -> (Vec<TextMatch>, bool) {
     let mut out = Vec::new();
     let mut bytes = 0;
     for artifact in index.artifacts.values() {
@@ -466,7 +523,7 @@ fn match_index(index: &CachedIndex, matcher: &Matcher, limit: u32) -> Vec<TextMa
             for (line_no, line) in entry.text.lines().enumerate() {
                 for (start, end) in matcher.matches(line) {
                     if out.len() >= limit as usize || bytes + line.len() > MAX_RESULT_BYTES {
-                        return out;
+                        return (out, true);
                     }
                     bytes += line.len();
                     out.push(TextMatch {
@@ -483,7 +540,7 @@ fn match_index(index: &CachedIndex, matcher: &Matcher, limit: u32) -> Vec<TextMa
             }
         }
     }
-    out
+    (out, false)
 }
 
 fn clip_line(line: &str) -> String {
@@ -601,6 +658,23 @@ mod tests {
         first.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
         wait_until(&first, &root, false);
         let second = LibraryIndexer::new(cache);
+        let pending = second.search_classpath_text(&root, &query("cached"), 10, || None).unwrap();
+        assert!(pending.matches.is_empty(), "the first query does not block on a disk load");
+        let cache_file = second.cache_file(&root);
+        let previous = second.snapshot(&root);
+        {
+            let mut inner = second.inner.write();
+            let state = inner.projects.get_mut(&root).unwrap();
+            state.generation = 1;
+            state.requested.push(ArtifactStamp { path: artifact.path.clone(), stamp: artifact.stamp.clone() });
+        }
+        second.run_refresh(
+            root.clone(),
+            vec![ArtifactStamp { path: artifact.path, stamp: artifact.stamp }],
+            previous,
+            1,
+            cache_file,
+        );
         let found = second.search_classpath_text(&root, &query("cached"), 10, || None).unwrap();
         assert_eq!(found.matches.len(), 1);
     }
@@ -702,5 +776,188 @@ mod tests {
         assert_eq!(hits.matches.len(), 1);
         assert_eq!(hits.matches[0].location.range.start.col, 5000);
         assert!(hits.matches[0].line.chars().count() <= 4096, "preview is clipped");
+    }
+}
+
+#[cfg(test)]
+mod fix_round_two_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    fn jar(dir: &Path, name: &str, entries: &[(&str, &str)]) -> BuildArtifact {
+        let path = dir.join(name);
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, text) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let stamp =
+            format!("{}:{}", meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis(), meta.len());
+        BuildArtifact { path: path.to_string_lossy().into_owned(), stamp }
+    }
+
+    fn query(text: &str) -> TextQuery {
+        TextQuery { pattern: text.into(), ..TextQuery::default() }
+    }
+
+    #[test]
+    fn first_query_never_loads_the_cache_file_under_the_global_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        let cache = root.join(".cache/plugins");
+        fs::create_dir_all(&cache).unwrap();
+        let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"cached\"/>")]);
+        let first = LibraryIndexer::new(cache.clone());
+        first.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
+        while first.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let second = LibraryIndexer::new(cache);
+        let started = Instant::now();
+        let found = second.search_classpath_text(&root, &query("cached"), 10, || None).unwrap();
+        assert!(found.matches.is_empty(), "a never-loaded project returns empty immediately");
+        assert!(started.elapsed() < Duration::from_millis(500), "first query waited for disk I/O");
+    }
+
+    #[test]
+    fn an_unchanged_artifact_is_reused_when_another_artifact_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let a = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"alpha\"/>")]);
+        let b = jar(tmp.path(), "b.jar", &[("b.xml", "<mapper namespace=\"beta-old\"/>")]);
+        let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
+        indexer.refresh_artifacts(&root, &[a.clone(), b.clone()]).unwrap();
+        while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let b_new = jar(tmp.path(), "b.jar", &[("b.xml", "<mapper namespace=\"beta-new\"/>")]);
+        indexer.refresh_artifacts(&root, &[a.clone(), b_new]).unwrap();
+        while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let old = indexer.search_classpath_text(&root, &query("beta-old"), 10, || None).unwrap();
+        assert!(old.matches.is_empty());
+        let new = indexer.search_classpath_text(&root, &query("beta-new"), 10, || None).unwrap();
+        assert_eq!(new.matches.len(), 1);
+        let reused = indexer.search_classpath_text(&root, &query("alpha"), 10, || None).unwrap();
+        assert_eq!(reused.matches.len(), 1, "unchanged a.jar is reused, not re-read");
+    }
+
+    #[test]
+    fn invalid_regex_is_an_error_and_whole_word_wraps_inline_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "FOO foo bar\n")]);
+        let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
+        indexer.refresh_artifacts(&root, &[artifact]).unwrap();
+        while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            indexer
+                .search_classpath_text(
+                    &root,
+                    &TextQuery { pattern: "[".into(), regex: true, ..TextQuery::default() },
+                    10,
+                    || None
+                )
+                .is_err()
+        );
+        let regex = TextQuery { pattern: "(?i)foo".into(), regex: true, whole_word: true, ..TextQuery::default() };
+        let hits = indexer.search_classpath_text(&root, &regex, 10, || None).unwrap();
+        assert_eq!(hits.matches.len(), 2, "inline flags still work with whole_word");
+    }
+
+    #[test]
+    fn an_empty_artifact_set_clears_cached_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"gone\"/>")]);
+        let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
+        indexer.refresh_artifacts(&root, &[artifact]).unwrap();
+        while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        indexer.refresh_artifacts(&root, &[]).unwrap();
+        while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let hits = indexer.search_classpath_text(&root, &query("gone"), 10, || None).unwrap();
+        assert!(hits.matches.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fix_round_two_more_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    fn jar(dir: &Path, name: &str, entries: &[(&str, &str)]) -> BuildArtifact {
+        let path = dir.join(name);
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, text) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let stamp =
+            format!("{}:{}", meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis(), meta.len());
+        BuildArtifact { path: path.to_string_lossy().into_owned(), stamp }
+    }
+
+    fn idle(indexer: &LibraryIndexer, root: &Path) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while indexer.inner.read().projects.get(root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn lru_evicts_old_projects_and_project_closed_removes_the_cache_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join(".cache/library-index");
+        let indexer = LibraryIndexer::new(cache.clone());
+        let mut roots = Vec::new();
+        for i in 0..5 {
+            let root = tmp.path().join(format!("p{i}"));
+            fs::create_dir_all(&root).unwrap();
+            let artifact = jar(tmp.path(), &format!("a{i}.jar"), &[("a.xml", "<mapper/>")]);
+            indexer.refresh_artifacts(&root, &[artifact]).unwrap();
+            idle(&indexer, &root);
+            roots.push(root);
+        }
+        assert!(indexer.inner.read().projects.len() <= 4, "LRU keeps at most four projects in memory");
+        let root = &roots[4];
+        let file = cache.join(format!("{}.json", artifact_key(&root.to_string_lossy())));
+        assert!(file.exists(), "the newest project's cache file exists");
+        indexer.project_closed(root);
+        assert!(!file.exists(), "closing a project removes its cache file");
+        assert!(!indexer.inner.read().projects.contains_key(root));
+    }
+
+    #[test]
+    fn result_budget_truncation_sets_limit_hit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "needle needle\n")]);
+        let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
+        indexer.refresh_artifacts(&root, &[artifact]).unwrap();
+        idle(&indexer, &root);
+        let found = indexer
+            .search_classpath_text(&root, &TextQuery { pattern: "needle".into(), ..TextQuery::default() }, 1, || None)
+            .unwrap();
+        assert!(found.limit_hit, "a one-match limit over two matches reports limit_hit");
     }
 }

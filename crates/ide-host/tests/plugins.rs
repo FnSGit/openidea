@@ -8098,6 +8098,28 @@ fn build_dependencies_need_the_grant_and_a_trusted_project() {
     assert_eq!(f.host.info_of(id).unwrap().stats.crashes, 0);
 }
 
+/// `build.search-classpath-text` uses the same trust and grant boundary as
+/// the other `build` calls.
+#[test]
+fn classpath_text_search_needs_the_grant_and_a_trusted_project() {
+    let f = fixture(Limits::default());
+    let id = "test.build-classpath-search";
+    f.install(&sample("build-classpath-search"));
+
+    f.host.set_capability(id, "build.read", false).unwrap();
+    let err = f.host.run_command(id, "classpath-search", None, f.inv()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::PermissionDenied, "{err:?}");
+    assert!(err.message.contains("build.read"), "{err:?}");
+    f.host.set_capability(id, "build.read", true).unwrap();
+
+    let mut untrusted = TestWorkspace::new(&f.project);
+    Arc::get_mut(&mut untrusted).unwrap().trusted = false;
+    f.host.set_workspace(Some(untrusted));
+    let err = f.host.run_command(id, "classpath-search", None, f.inv()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::PermissionDenied, "{err:?}");
+    assert_eq!(f.host.info_of(id).unwrap().stats.crashes, 0);
+}
+
 /// The grant is new in API 1.10: an older `engines.openidea` can't ask for it.
 #[test]
 fn the_build_grant_needs_api_1_10() {
