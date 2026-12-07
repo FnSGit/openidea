@@ -8,6 +8,10 @@
 //! (`daoSupport.update(Entity.class.getName().concat(".updateByPkNo"), …)`)
 //! is read too: the method and the calls on it jump to the XML holding the
 //! statement, and the XML jumps back to the method.
+//!
+//! The XML may also live in a dependency jar: the host indexes the XML of the
+//! jars the project resolved, and the plugin reads the entries it needs from
+//! them, so a mapper of a library navigates like one of the project.
 
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
 use openidea_plugin::text::{offset, position};

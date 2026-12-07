@@ -36,7 +36,7 @@ sdk/rust/openidea-plugin/     # the Rust SDK (host API, Plugin trait, mock host)
 crates/ide-plugin/tests/fixtures/  # test plugins: hello, jobs, language-toy, misbehave, semantic-tokens, hover, commit, inlay-hints, decorations
 ```
 
-The plugin API is defined in [`wit/`](../wit/) (`openidea:plugin@1.19.0`, world
+The plugin API is defined in [`wit/`](../wit/) (`openidea:plugin@1.20.0`, world
 `plugin`).
 
 ## 1. Quick start
@@ -363,7 +363,7 @@ machine. Users can revoke optional capabilities in Settings › Plugins.
 | `editor.write`           | medium | `TextEditor::apply_edits`                                                                                                                                               |
 | `vcs.read`               | low    | `Project::vcs_status`, `vcs_remotes`, `vcs_log`, `vcs_blame`, `vcs_diff` (new reads require trust), `host::pending_commit`, before-commit checks                        |
 | `vcs.write`              | medium | `Project::vcs_fetch` (trusted projects only), `host::set_commit_message`                                                                                                |
-| `build.read`             | low    | API 1.10: `Project::build_dependencies`, the Maven / Gradle dependency graph the IDE resolved; trusted projects only                                                    |
+| `build.read`             | low    | API 1.10: `Project::build_dependencies`, the dependency graph the IDE resolved; API 1.20: `Project::build_artifacts` / `build_artifact_entries`, the resolved jars      |
 | `storage`                | low    | `host::storage` (64 MiB per plugin, counting UTF-8 bytes of keys and values)                                                                                            |
 | `events`                 | low    | file opened/saved, editor focused, repository changed events                                                                                                            |
 | `events.input`           | medium | `action-performed` and `input-mode-changed` events                                                                                                                      |
@@ -436,6 +436,44 @@ are always available. Calling a gated function without its capability returns
 (Git Toolbox still shows the branch without `vcs.write`).
 
 ## 3. Writing code (Rust SDK)
+
+### API 1.20
+
+API 1.20.0 is in development on `main`. Use `engines.openidea = "^1.20"` and the
+matching SDK. Plugins for 1.19 and earlier keep working. New in 1.20:
+
+- **The resolved dependency jars (`build.artifacts`).**
+  `Project::build_artifacts()` returns the binary jars the project resolved —
+  the Maven / Gradle dependencies as they lie in the local repositories, plus
+  the packaged jars of the project's own modules — each with a cheap freshness
+  stamp (`<mtime-ms>:<len>`). No build tool runs. Requires `build.read` and a
+  trusted project.
+- **The entries under them (`build.artifact-entries`).**
+  `Project::build_artifact_entries(&artifacts, glob, limit)` lists the entries
+  of those jars whose entry path matches a glob (`**/*.xml`), with the text of
+  the UTF-8 ones. Only jars `build_artifacts` returned may be read: a path the
+  project never resolved is refused. The entries are read-only.
+- **A search in them (`build.search-classpath-text`).**
+  `Project::search_classpath_text(&query, limit)` finds text in the XML entries
+  of the resolved jars, in the index the host keeps in the background.
+
+The host keeps that index itself, so a plugin needs no `storage` and no
+`events`:
+
+- The XML entries of the resolved jars are scanned on a native background
+  thread, per project, when the project syncs and when a jar changed. A query
+  never starts or waits for a scan: it reads the last completed index, so the
+  results are empty until the first scan finishes.
+- A jar whose stamp changed is scanned again; the others are reused. The
+  finished index of a project is cached in the plugin cache directory
+  (`<plugins>/.cache/library-index`), keyed by the project, so a restart reuses
+  it. The cache holds the four most recently used projects (LRU) and is removed
+  with the project when it closes.
+- The scan is bounded: at most 256 jars, 10,000 XML entries, 16 MiB per entry
+  and 32 MiB of text per project; a query returns at most 32 MiB of match text.
+  A failed refresh keeps the last valid index.
+
+See [Dependency jars (API 1.20)](#dependency-jars-api-120).
 
 ### API 1.19
 
@@ -945,6 +983,9 @@ then run `openidea-plugin check`.
 | `Project::vcs_log(path, limit)`                                                                                | `vcs.log`                                    | API 1.4: newest first, at most 1000 commits, optional file history. Requires `vcs.read` and trust.                                                                                                                                                                                                                                                                                                                                          |
 | `Project::vcs_blame(path)`                                                                                     | `vcs.blame`                                  | API 1.4: attribution including unsaved editor text. Requires `vcs.read` and trust.                                                                                                                                                                                                                                                                                                                                                          |
 | `Project::build_dependencies(module)`                                                                          | `build.dependencies`                         | API 1.10: the Maven / Gradle dependency graph the IDE resolved, flat, each module a root; nothing is resolved for the call. Requires `build.read` and trust.                                                                                                                                                                                                                                                                                |
+| `Project::build_artifacts()`                                                                                   | `build.artifacts`                            | API 1.20: the binary dependency jars the IDE resolved, with a freshness stamp each; nothing is resolved for the call. Requires `build.read` and trust.                                                                                                                                                                                                                                                                                      |
+| `Project::build_artifact_entries(artifacts, glob, limit)`                                                      | `build.artifact-entries`                     | API 1.20: the entries of those jars whose path matches the glob, with their text; only jars `build_artifacts` returned may be read. Requires `build.read` and trust.                                                                                                                                                                                                                                                                        |
+| `Project::search_classpath_text(query, limit)`                                                                 | `build.search-classpath-text`                | API 1.20: a search in the host's background index of the XML text of those jars; empty until the first scan of the project finishes. Requires `build.read` and trust.                                                                                                                                                                                                                                                                       |
 | `Project::vcs_diff(path, against)`                                                                             | `vcs.diff`                                   | API 1.4: disk working tree against HEAD/revision, optionally one file. None outside Git; fails above 4 MiB. Requires `vcs.read` and trust.                                                                                                                                                                                                                                                                                                  |
 | `TextEditor::apply_edits(version, edits)`                                                                      | `editor.text-editor.apply-edits`             | One undoable change, only if the document is still at `version` — else `Error::Stale` and nothing changes. `transform_selections` retries once.                                                                                                                                                                                                                                                                                             |
 | `Project::root()`, `read_file(path)`                                                                           | `workspace.project`                          | Absolute or project-relative; `..`/symlinks escaping the root are rejected; UTF-8 only, ≤ 16 MiB; unsaved editor contents win; a missing path is `Error::NotFound`.                                                                                                                                                                                                                                                                         |
@@ -1184,6 +1225,59 @@ for (i, node) in graph.iter().enumerate() {
 
 In tests, `MockHost::set_build_dependencies(nodes)` sets the graph that
 `build_dependencies(None)` returns; a module narrows it as the IDE does.
+
+### Dependency jars (API 1.20)
+
+A plugin can read what the project resolved as jars: the mapper XML of a
+dependency, the class of an interface it only has as bytecode. Declare
+`build.read` (low risk) and use API 1.20:
+
+```toml
+engines.openidea = "^1.20"
+
+[capabilities]
+required = ["build.read"]
+```
+
+```rust
+let project = inv.project().ok_or("no project")?;
+let jars: Vec<String> = project.build_artifacts()?.into_iter().map(|a| a.path).collect();
+for entry in project.build_artifact_entries(&jars, "**/*Mapper.xml", 32)? {
+    if let Some(text) = entry.text {
+        // `entry.entry_path` is the path inside the jar; `entry.artifact_path` the jar.
+        host::log(LogLevel::Info, &format!("{}:{}", entry.artifact_path, entry.entry_path));
+    }
+}
+```
+
+| SDK                                    | WIT                                          | Notes                                        |
+| -------------------------------------- | -------------------------------------------- | -------------------------------------------- |
+| `Project::build_artifacts()`           | `build.artifacts(project)`                   | The resolved jars and their freshness stamps |
+| `Project::build_artifact_entries(…)`   | `build.artifact-entries(project, a, g, n)`   | Their entries matching a glob, with the text |
+| `Project::search_classpath_text(q, n)` | `build.search-classpath-text(project, q, n)` | A search in the host's background index      |
+
+- The jars are the ones the IDE already resolved: the Maven / Gradle
+  dependencies as they lie in the local repositories (a custom Maven local
+  repository and Gradle's cache included), plus the packaged jars of the
+  project's own modules. POMs, sources jars and classes directories are not
+  artifacts. Nothing is resolved for the call and no build tool runs.
+- `stamp` is `<mtime-ms>:<len>`: cheap enough to compare, and enough to tell
+  that a jar changed.
+- Only jars `build_artifacts` returned may be read: a path the project never
+  resolved is refused, whatever the plugin asks for. Entries are read-only,
+  and their paths cannot escape the archive.
+- `glob` matches the entry path inside the archive (`**/*.xml`,
+  `**/com/acme/UserMapper.class`). A binary entry (a class) is listed without
+  text; so is one above 16 MiB. At most 256 jars and 10,000 entries per call,
+  and at most 32 MiB of text over all of them.
+- `search_classpath_text` searches the XML entries of the resolved jars in the
+  index the host keeps in the background (see [API 1.20](#api-120)): the
+  results are empty until the first scan of the project finishes, and a query
+  never waits for one.
+- The project must be trusted; otherwise the calls are `denied`.
+
+In tests, `MockHost::set_build_artifacts(artifacts)` and
+`MockHost::set_build_artifact_entries(entries)` set what the calls return.
 
 ### Reading the clipboard (API 1.11)
 

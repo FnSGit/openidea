@@ -8098,6 +8098,66 @@ fn build_dependencies_need_the_grant_and_a_trusted_project() {
     assert_eq!(f.host.info_of(id).unwrap().stats.crashes, 0);
 }
 
+/// `build.artifacts` hands a plugin the jars the project resolved, with
+/// `build.read` in a trusted project (API 1.20).
+#[test]
+fn build_artifacts_need_the_grant_and_a_trusted_project() {
+    let f = fixture(Limits::default());
+    let id = "test.build-graph";
+    f.install(&sample("build-graph"));
+    let jar = f.project.join("lib/app.jar");
+    mapper_jar(&jar);
+    f.workspace.artifacts.lock().push(ide_plugin::BuildArtifact { path: to_ipc(&jar), stamp: "1:2".into() });
+
+    // Without the grant the call is denied.
+    f.host.set_capability(id, "build.read", false).unwrap();
+    let err = f.host.run_command(id, "artifacts", None, f.inv()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::PermissionDenied, "{err:?}");
+    assert!(err.message.contains("build.read"), "{err:?}");
+    f.host.set_capability(id, "build.read", true).unwrap();
+
+    // The jars are the ones the project resolved: not in an untrusted project.
+    let mut untrusted = TestWorkspace::new(&f.project);
+    Arc::get_mut(&mut untrusted).unwrap().trusted = false;
+    f.host.set_workspace(Some(untrusted));
+    let err = f.host.run_command(id, "artifacts", None, f.inv()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::PermissionDenied, "{err:?}");
+    assert!(err.message.contains("trusted"), "{err:?}");
+    assert_eq!(f.host.info_of(id).unwrap().stats.crashes, 0);
+
+    // Trusted: the resolved jars, each with its freshness stamp.
+    f.host.set_workspace(Some(f.workspace.clone()));
+    assert_eq!(f.run(id, "artifacts", None).unwrap().unwrap(), format!("{} 1:2", to_ipc(&jar)));
+}
+
+/// `build.artifact-entries` reads the entries of the jars the project
+/// resolved, and of nothing else (API 1.20).
+#[test]
+fn artifact_entries_read_only_resolved_jars() {
+    let f = fixture(Limits::default());
+    let id = "test.build-graph";
+    f.install(&sample("build-graph"));
+    let jar = f.project.join("lib/mapper.jar");
+    mapper_jar(&jar);
+    let path = to_ipc(&jar);
+    f.workspace.artifacts.lock().push(ide_plugin::BuildArtifact { path: path.clone(), stamp: "1:2".into() });
+
+    // The XML of a resolved jar, with its text.
+    let listed = f.run(id, "artifact-entries", Some("**/*.xml")).unwrap().unwrap();
+    assert_eq!(listed, format!("{path} com/acme/UserMapper.xml <mapper/>"));
+
+    // A binary entry is listed without text.
+    let classes = f.run(id, "artifact-entries", Some("**/*.class")).unwrap().unwrap();
+    assert_eq!(classes, format!("{path} com/acme/UserMapper.class -"));
+
+    // A jar the project never resolved is refused.
+    let other = to_ipc(&f.project.join("lib/other.jar"));
+    let err = f.host.run_command(id, "artifact-entries-of", Some(&other), f.inv()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InvalidInput, "{err:?}");
+    assert!(err.message.contains("not a resolved artifact"), "{err:?}");
+    assert_eq!(f.host.info_of(id).unwrap().stats.crashes, 0);
+}
+
 /// `build.search-classpath-text` uses the same trust and grant boundary as
 /// the other `build` calls.
 #[test]
@@ -8128,7 +8188,7 @@ fn the_build_grant_needs_api_1_10() {
     let pkg = tmp.path().join("build-graph");
     copy_dir(&sample("build-graph"), &pkg);
     let manifest = std::fs::read_to_string(pkg.join("plugin.toml")).unwrap();
-    std::fs::write(pkg.join("plugin.toml"), manifest.replace("\"^1.10\"", "\"^1.9\"")).unwrap();
+    std::fs::write(pkg.join("plugin.toml"), manifest.replace("\"^1.20\"", "\"^1.9\"")).unwrap();
     let err = f.host.install_from_dir(&pkg, &Consent::all()).unwrap_err();
     assert!(err.message.contains("new in plugin API 1.10"), "{err:?}");
 }
