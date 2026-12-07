@@ -212,8 +212,7 @@ impl LibraryIndexer {
             self.finish_refresh(&root, generation);
             return;
         }
-        // Loading the persisted cache happens here, on the worker, off the
-        // data lock used by queries.
+        // Loading and scanning happen on the worker, off the data lock.
         let cache_loaded = load_index(&cache_file, &root).map(Arc::new);
         let previous = cache_loaded.or(previous);
         let result = build_index(&root, &requested, previous.as_deref());
@@ -228,21 +227,27 @@ impl LibraryIndexer {
                 return;
             }
         };
-        {
-            let mut inner = self.inner.write();
-            let Some(state) = inner.projects.get_mut(&root) else {
-                self.finish_refresh(&root, generation);
-                return;
-            };
-            if state.generation != generation {
-                return;
-            }
-            let _ = fs::create_dir_all(cache_file.parent().unwrap_or(Path::new(".")));
+        // Serialization and disk I/O must not hold the data lock.
+        if fs::create_dir_all(cache_file.parent().unwrap_or(Path::new("."))).is_ok() {
             let _ = write_index(&cache_file, &index);
-            state.index = index;
-            state.loaded = true;
-            state.refresh.state = RefreshState::Idle;
-            state.refresh.handle = None;
+        }
+        let published = {
+            let mut inner = self.inner.write();
+            match inner.projects.get_mut(&root) {
+                Some(state) if state.generation == generation => {
+                    state.index = index;
+                    state.loaded = true;
+                    state.refresh.state = RefreshState::Idle;
+                    state.refresh.handle = None;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !published {
+            // The project was closed while the worker was writing: do not
+            // leave a cache file behind for a project that no longer exists.
+            let _ = fs::remove_file(&cache_file);
         }
     }
 
@@ -287,7 +292,10 @@ impl LibraryIndexer {
         inner.next_used += 1;
         let state = inner.projects.get_mut(root)?;
         state.last_used = used;
-        Some(state.index.clone())
+        let index = state.index.clone();
+        drop(inner);
+        self.evict_if_needed();
+        Some(index)
     }
 
     /// Searches the last completed snapshot; a stamp change schedules refresh
@@ -331,7 +339,7 @@ impl LibraryIndexer {
     /// Releases the data lock, then evicts least-recently-used projects and
     /// persists their completed snapshots.
     fn evict_if_needed(&self) {
-        let victims: Vec<(PathBuf, Arc<CachedIndex>)> = {
+        let victims: Vec<(PathBuf, Arc<CachedIndex>, bool)> = {
             let mut inner = self.inner.write();
             if inner.projects.len() <= MAX_PROJECTS {
                 return;
@@ -343,10 +351,11 @@ impl LibraryIndexer {
                 .take(inner.projects.len() - MAX_PROJECTS)
                 .filter_map(|(_, root)| {
                     let state = inner.projects.get(&root)?;
-                    if state.refresh.state == RefreshState::Running || !state.loaded {
+                    if state.refresh.state == RefreshState::Running {
                         return None;
                     }
-                    inner.projects.remove(&root).map(|state| (root, state.index))
+                    let loaded = state.loaded;
+                    inner.projects.remove(&root).map(|state| (root, state.index, loaded))
                 })
                 .collect()
         };
@@ -355,8 +364,8 @@ impl LibraryIndexer {
         }
         let indexer = self.clone();
         let _ = std::thread::Builder::new().name("plugin-library-index-evict".into()).spawn(move || {
-            for (root, index) in victims {
-                if index.is_default() {
+            for (root, index, loaded) in victims {
+                if !loaded || index.is_default() {
                     continue;
                 }
                 let file = indexer.cache_file(&root);
@@ -854,12 +863,16 @@ mod fix_round_two_tests {
         let b = jar(tmp.path(), "b.jar", &[("b.xml", "<mapper namespace=\"beta-old\"/>")]);
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
         indexer.refresh_artifacts(&root, &[a.clone(), b.clone()]).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
         while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            assert!(Instant::now() < until, "refresh did not finish within 10s");
             std::thread::sleep(Duration::from_millis(5));
         }
         let b_new = jar(tmp.path(), "b.jar", &[("b.xml", "<mapper namespace=\"beta-new\"/>")]);
         indexer.refresh_artifacts(&root, &[a.clone(), b_new]).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
         while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            assert!(Instant::now() < until, "refresh did not finish within 10s");
             std::thread::sleep(Duration::from_millis(5));
         }
         let old = indexer.search_classpath_text(&root, &query("beta-old"), 10, || None).unwrap();
@@ -878,7 +891,9 @@ mod fix_round_two_tests {
         let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "FOO foo bar\n")]);
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
         indexer.refresh_artifacts(&root, &[artifact]).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
         while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            assert!(Instant::now() < until, "refresh did not finish within 10s");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(
@@ -904,11 +919,15 @@ mod fix_round_two_tests {
         let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"gone\"/>")]);
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
         indexer.refresh_artifacts(&root, &[artifact]).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
         while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            assert!(Instant::now() < until, "refresh did not finish within 10s");
             std::thread::sleep(Duration::from_millis(5));
         }
         indexer.refresh_artifacts(&root, &[]).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
         while indexer.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            assert!(Instant::now() < until, "refresh did not finish within 10s");
             std::thread::sleep(Duration::from_millis(5));
         }
         let hits = indexer.search_classpath_text(&root, &query("gone"), 10, || None).unwrap();
