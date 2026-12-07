@@ -2822,9 +2822,34 @@ mod tests {
         "}\n"
     );
 
-    /// The project's jars: the mapper XML of one, the mapper class of
-    /// another. The host's index finds the entries naming the namespace.
-    fn jar_setup(host: &MockHost) {
+    /// A mapper interface with two methods.
+    const TWO_METHOD_JAVA: &str = concat!(
+        "package com.acme;\n",
+        "\n",
+        "public interface AccountMapper {\n",
+        "    Account selectById(Long id);\n",
+        "\n",
+        "    Account selectByName(String name);\n",
+        "}\n"
+    );
+
+    /// The mapper XML of a dependency jar, with the two statements.
+    const TWO_METHOD_JAR_XML: &str = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<mapper namespace=\"com.acme.AccountMapper\">\n",
+        "  <select id=\"selectById\" resultType=\"Account\">\n",
+        "    select * from accounts where id = #{id}\n",
+        "  </select>\n",
+        "  <select id=\"selectByName\" resultType=\"Account\">\n",
+        "    select * from accounts where name = #{name}\n",
+        "  </select>\n",
+        "</mapper>\n"
+    );
+
+    /// The project's jars: the mapper XMLs of one, the mapper class of
+    /// another. The host's index finds the entries naming the namespace;
+    /// the counter counts the classpath queries the plugin makes.
+    fn jar_setup(host: &MockHost) -> std::rc::Rc<std::cell::Cell<u32>> {
         host.set_build_artifacts(vec![
             BuildArtifact { path: "/m2/mapper.jar".into(), stamp: "1:100".into() },
             BuildArtifact { path: "/m2/model.jar".into(), stamp: "1:100".into() },
@@ -2836,16 +2861,25 @@ mod tests {
                 text: Some(JAR_XML.into()),
             },
             ArtifactEntry {
+                artifact_path: "/m2/mapper.jar".into(),
+                entry_path: "mapper/AccountMapper.xml".into(),
+                text: Some(TWO_METHOD_JAR_XML.into()),
+            },
+            ArtifactEntry {
                 artifact_path: "/m2/model.jar".into(),
                 entry_path: "com/acme/UserMapper.class".into(),
                 text: None,
             },
         ]);
-        host.on_classpath_search(|query, _| {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = calls.clone();
+        host.on_classpath_search(move |query, _| {
+            count.set(count.get() + 1);
             let namespace = query.pattern.split(r#"["']"#).nth(1).unwrap_or_default().replace('\\', "");
             let mut matches = Vec::new();
             for (artifact, entry, text) in [
                 ("/m2/mapper.jar", "mapper/UserMapper.xml", JAR_XML),
+                ("/m2/mapper.jar", "mapper/AccountMapper.xml", TWO_METHOD_JAR_XML),
                 ("/m2/mapper.jar", "mapper/IspSignBusiInfoMapper.xml", ENTITY_JAR_XML),
             ] {
                 if !text.contains(&format!("namespace=\"{namespace}\"")) {
@@ -2861,6 +2895,7 @@ mod tests {
             }
             Ok(TextSearch { matches, limit_hit: false })
         });
+        calls
     }
 
     /// A mapper XML inside a dependency jar is navigated both ways: the
@@ -2900,12 +2935,20 @@ mod tests {
     }
 
     /// An entity namespace without a project source has no target: its
-    /// class is not the repository method the statement names.
+    /// class is in the jar, but it is not the repository method the
+    /// statement names.
     #[test]
     fn an_entity_namespace_without_a_project_source_has_no_target() {
         let host = MockHost::install();
         host.add_file("pom.xml", "<project/>");
         jar_setup(&host);
+        // The entity's class is in the jar: the mapper class path is the
+        // only thing that could name it, and it does not.
+        host.set_build_artifact_entries(vec![ArtifactEntry {
+            artifact_path: "/m2/model.jar".into(),
+            entry_path: "com/dcits/cisp/entity/IspSignBusiInfo.class".into(),
+            text: None,
+        }]);
         let mut n = Navigator::default();
         let jar = doc("/m2/mapper.jar!/mapper/IspSignBusiInfoMapper.xml", "xml", ENTITY_JAR_XML);
         let at = Position::new(2, column(ENTITY_JAR_XML, 2, "updateByPkNo"));
@@ -2940,5 +2983,56 @@ mod tests {
         let mut paths: Vec<&str> = to.iter().map(|l| l.path.as_str()).collect();
         paths.sort();
         assert_eq!(paths, ["/m2/model.jar!/com/acme/UserMapper.class", "/m2/other.jar!/com/acme/UserMapper.class"]);
+    }
+
+    /// The classpath is asked once for the interface, not once for each of
+    /// its methods.
+    #[test]
+    fn the_classpath_is_asked_once_for_the_interface() {
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/AccountMapper.java", TWO_METHOD_JAVA);
+        host.add_file("pom.xml", "<project/>");
+        let calls = jar_setup(&host);
+        let mut n = Navigator::default();
+        let java = doc("/project/src/main/java/com/acme/AccountMapper.java", "java", TWO_METHOD_JAVA);
+        let markers = n.line_markers(&java);
+        assert_eq!(markers.len(), 2, "{markers:?}");
+        for marker in &markers {
+            assert_eq!(marker.target.as_ref().unwrap().path, "/m2/mapper.jar!/mapper/AccountMapper.xml");
+        }
+        assert_eq!(calls.get(), 1, "the classpath is asked once for the interface, not once per method");
+    }
+
+    /// The mapper interface is in another open project: the jar's XML finds
+    /// it there, not only in the project the document belongs to.
+    #[test]
+    fn the_jar_xml_finds_the_interface_of_another_open_project() {
+        let host = MockHost::install();
+        host.add_project("/other");
+        // The interface is only in the other project.
+        host.add_file("/other/src/main/java/com/acme/UserMapper.java", MAPPER_JAVA);
+        host.add_file("pom.xml", "<project/>");
+        jar_setup(&host);
+        let mut n = Navigator::default();
+        let jar = doc("/m2/mapper.jar!/mapper/UserMapper.xml", "xml", JAR_XML);
+        let to = n.definition(&jar, Position::new(2, column(JAR_XML, 2, "selectById")));
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert_eq!(to[0].path, "/other/src/main/java/com/acme/UserMapper.java");
+        assert_eq!(to[0].range.start, Position::new(3, column(MAPPER_JAVA, 3, "selectById")));
+    }
+
+    /// The project's XML whose interface is only in a jar: the mapper class
+    /// of the jar is the target.
+    #[test]
+    fn a_project_xml_without_the_interface_reaches_the_jars_class() {
+        let host = MockHost::install();
+        host.add_file("src/main/resources/mapper/UserMapper.xml", JAR_XML);
+        host.add_file("pom.xml", "<project/>");
+        jar_setup(&host);
+        let mut n = Navigator::default();
+        let xml = doc("/project/src/main/resources/mapper/UserMapper.xml", "xml", JAR_XML);
+        let to = n.definition(&xml, Position::new(2, column(JAR_XML, 2, "selectById")));
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert_eq!(to[0].path, "/m2/model.jar!/com/acme/UserMapper.class");
     }
 }
