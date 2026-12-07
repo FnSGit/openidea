@@ -9,18 +9,14 @@
 //! is read too: the method and the calls on it jump to the XML holding the
 //! statement, and the XML jumps back to the method.
 
-use crate::classpath_index::ClasspathIndex;
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
 use openidea_plugin::text::{offset, position};
 use openidea_plugin::{
-    Context, Error, Event, EventKind, Invocation, Location, LogLevel, Plugin, Position, Project, Range, TextQuery,
-    host, register_plugin,
+    Error, Invocation, Location, Plugin, Position, Project, Range, TextQuery, host, register_plugin,
 };
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-pub mod classpath_index;
 pub mod java_repository;
 
 /// How long a namespace without an XML file is not looked up again.
@@ -36,6 +32,13 @@ const MAX_TYPES: u32 = 16;
 /// Matches one statement search may return: the host counts occurrences,
 /// not files, so the limit is generous.
 const MAX_STATEMENT_MATCHES: u32 = 512;
+/// Matches the classpath index may return: the host counts occurrences,
+/// not files, so the limit is generous.
+const MAX_CLASSPATH_MATCHES: u32 = 512;
+/// The entries of one jar that are read.
+const MAX_CLASSPATH_ENTRIES: u32 = 10_000;
+/// The entries of a jar that are mapper XMLs.
+const ENTRY_GLOB: &str = "**/*.xml";
 const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
 
 /// A named thing and where its name is.
@@ -744,6 +747,17 @@ fn is_under(path: &str, root: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || root.ends_with(['/', '\\']) || rest.starts_with(['/', '\\']))
 }
 
+/// The XML of one entry of a jar: the entry is read by its own path, so a
+/// jar is not read entry by entry.
+fn read_jar_entry(project: &Project, artifact: &str, entry: &str) -> Option<MapperXml> {
+    // An entry path with a wildcard of its own is read with the XML glob.
+    let glob = if entry.contains(['*', '?', '[', ']', '{', '}']) { ENTRY_GLOB } else { entry };
+    let artifacts = [artifact.to_owned()];
+    let entries = project.build_artifact_entries(&artifacts, glob, MAX_CLASSPATH_ENTRIES).ok()?;
+    let entry = entries.into_iter().find(|e| e.entry_path == entry)?;
+    Some(parse_xml(entry.text.as_deref()?))
+}
+
 /// The repository methods naming a statement: the method's name and where it
 /// is declared.
 type RepoMethods = Vec<(String, Location)>;
@@ -759,12 +773,6 @@ pub struct Navigator {
     xml_candidates: BTreeMap<String, BTreeMap<String, (Instant, Vec<String>)>>,
     /// project root → statement key → the repository methods naming it.
     repo_methods: BTreeMap<String, BTreeMap<String, (Instant, RepoMethods)>>,
-    /// The mapper XMLs of the projects' dependency jars: the events build
-    /// it, the providers only read it.
-    index: ClasspathIndex,
-    /// The projects whose classpath is being indexed: a project is indexed
-    /// once, however many events name it.
-    indexing: BTreeSet<String>,
 }
 
 impl Navigator {
@@ -834,6 +842,9 @@ impl Navigator {
     /// finds the project's XML files and the ones holding the statement are
     /// the answer: a stub of the same namespace that misses the id is
     /// passed over.
+    ///
+    /// A project that does not hold the statement at all asks the host's
+    /// classpath index: a dependency jar may hold it.
     fn xml_for_statement(&mut self, project: &Project, namespace: &str, id: &str) -> Vec<(String, MapperXml, Range)> {
         let mut files: Vec<(String, MapperXml)> = Vec::new();
         let simple = namespace.rsplit('.').next().unwrap_or(namespace);
@@ -861,7 +872,7 @@ impl Navigator {
                 }
             }
         }
-        files
+        let mut out: Vec<(String, MapperXml, Range)> = files
             .into_iter()
             .filter(|(_, xml)| xml.namespace.as_ref().is_some_and(|n| n.name == namespace))
             .filter_map(|(path, xml)| {
@@ -869,7 +880,53 @@ impl Navigator {
                 let range = statement.range;
                 Some((path, xml, range))
             })
-            .collect()
+            .collect();
+        if out.is_empty() {
+            // The project's XML does not hold the statement: a dependency jar
+            // may.
+            out = Self::classpath_xml_for_statement(project, namespace, id);
+        }
+        out
+    }
+
+    /// The mapper XMLs of the project's dependency jars that hold the
+    /// statement `id` of `namespace`: the entry's path, its XML and the
+    /// statement's range.
+    ///
+    /// The host's index of the jars' XML text finds the entries that name
+    /// the namespace or the statement; each of them is read and parsed, and
+    /// the ones that hold the statement are the answer.
+    fn classpath_xml_for_statement(project: &Project, namespace: &str, id: &str) -> Vec<(String, MapperXml, Range)> {
+        let query = TextQuery {
+            pattern: format!(
+                r#"namespace\s*=\s*["']{}["']|id\s*=\s*["']{}["']"#,
+                escape_pattern(namespace),
+                escape_pattern(id)
+            ),
+            regex: true,
+            case_sensitive: true,
+            ..Default::default()
+        };
+        let Ok(found) = project.search_classpath_text(&query, MAX_CLASSPATH_MATCHES) else { return Vec::new() };
+        // The entries the search found, by the jar they are in.
+        let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for m in found.matches {
+            let Some((artifact, entry)) = m.location.path.split_once("!/") else { continue };
+            wanted.entry(artifact.to_owned()).or_default().insert(entry.to_owned());
+        }
+        let mut out = Vec::new();
+        for (artifact, entries) in wanted {
+            for entry in entries {
+                let Some(xml) = read_jar_entry(project, &artifact, &entry) else { continue };
+                if !xml.namespace.as_ref().is_some_and(|n| n.name == namespace) {
+                    continue;
+                }
+                let Some(statement) = xml.statements.iter().find(|s| s.name == id) else { continue };
+                let range = statement.range;
+                out.push((format!("{artifact}!/{entry}"), xml, range));
+            }
+        }
+        out
     }
 
     /// The project's XML files the namespace search finds. The search reads
@@ -1233,54 +1290,6 @@ impl Navigator {
             out
         }
     }
-
-    /// Runs one step of the scan of the classpath of `project`.
-    ///
-    /// A step reads a few jars and returns: the event that started it
-    /// returns promptly, and the next event continues the scan where this
-    /// one stopped. The project stays marked as indexing until the scan is
-    /// done, and the providers never wait for it: they only read the index
-    /// it fills. `ctx` is the window the event came from: the index belongs
-    /// to the project, not to the window.
-    fn ensure_project_index(&mut self, project: &Project, _ctx: &Invocation) {
-        let Ok(root) = project.root() else { return };
-        let task = host::begin_task(&format!("MyBatis: index {root}"), true);
-        match self.index.ensure_step(project, &task, false) {
-            Ok(true) => {
-                // The scan is done: the project is indexed.
-                self.indexing.remove(&root);
-            }
-            Ok(false) => {
-                // The scan continues with the next event.
-                self.indexing.insert(root);
-            }
-            Err(Error::Cancelled) => {
-                self.indexing.remove(&root);
-            }
-            Err(error) => {
-                self.indexing.remove(&root);
-                host::log(LogLevel::Warn, &format!("the classpath of {root} is not indexed: {error}"));
-            }
-        }
-    }
-
-    /// Checks the projects whose index was built: the schedule refreshes
-    /// them, and only them.
-    ///
-    /// The projects in memory and the ones a previous session left in the
-    /// storage are checked; the projects that were never used are not. The
-    /// projects the events of this batch named are left alone: they were
-    /// just indexed.
-    fn refresh_loaded_projects(&mut self, fresh: &BTreeSet<String>, ctx: &Invocation) {
-        let Ok(projects) = host::projects() else { return };
-        let mut roots: BTreeSet<String> = self.index.loaded().into_iter().collect();
-        roots.extend(self.index.stored());
-        roots.retain(|root| !fresh.contains(root));
-        for root in roots {
-            let Some(project) = projects.iter().find(|p| p.root().is_ok_and(|other| other == root)) else { continue };
-            self.ensure_project_index(project, ctx);
-        }
-    }
 }
 
 fn contains(r: Range, p: Position) -> bool {
@@ -1437,87 +1446,7 @@ fn annotation_param_completion(doc: &Document, at: Position) -> Vec<CompletionIt
     Vec::new()
 }
 
-/// Whether the path is a Java or an XML file: the plugin listens to those.
-fn is_mapper_file(path: &str) -> bool {
-    let path = path.to_ascii_lowercase();
-    path.ends_with(".java") || path.ends_with(".xml")
-}
-
-/// The file of a caret event that came to rest: a caret that is still
-/// moving says nothing about the file.
-///
-/// The event is JSON: `{path, line, col, settled}`.
-fn settled_path(data: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(data).ok()?;
-    if !value.get("settled").and_then(serde_json::Value::as_bool).unwrap_or(false) {
-        return None;
-    }
-    value.get("path").and_then(serde_json::Value::as_str).map(str::to_owned)
-}
-
 impl Plugin for Navigator {
-    /// Listens to the Java and XML files of every project, and to the
-    /// schedule: the classpath index is built for the project a file
-    /// belongs to, never for all the open ones.
-    fn activate(&mut self, ctx: &Context) -> Result<(), Error> {
-        if !ctx.has("events") {
-            host::log(LogLevel::Warn, "the events capability is not granted: the classpath is not indexed");
-            return Ok(());
-        }
-        for kind in ["file-opened", "file-saved"] {
-            if let Err(error) = host::subscribe_paths(kind, &["**/*.java", "**/*.xml"]) {
-                host::log(LogLevel::Warn, &format!("the {kind} events are not delivered: {error}"));
-            }
-        }
-        for kind in [EventKind::CaretMoved, EventKind::Scheduled] {
-            if let Err(error) = host::subscribe(kind) {
-                host::log(LogLevel::Warn, &format!("the {kind:?} events are not delivered: {error}"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Runs a step of the scan of the classpath of the project the events
-    /// belong to.
-    ///
-    /// A file names its project, and only that project is scanned: the
-    /// other open projects are not touched. The scan continues with the
-    /// next event; it never starts again. The schedule checks the projects
-    /// that are loaded, not every open one.
-    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
-        // The projects the events name, once each.
-        let mut wanted: BTreeMap<String, Project> = BTreeMap::new();
-        let mut scheduled = false;
-        for event in events {
-            let path: Cow<'_, str> = match event {
-                Event::FileOpened(path) | Event::FileSaved(path) => Cow::Borrowed(path.as_str()),
-                // The caret that came to rest: the file is in use.
-                Event::Other { kind, data } if kind == "caret-moved" => match settled_path(data) {
-                    Some(path) => Cow::Owned(path),
-                    None => continue,
-                },
-                Event::Scheduled => {
-                    scheduled = true;
-                    continue;
-                }
-                _ => continue,
-            };
-            if !is_mapper_file(&path) {
-                continue;
-            }
-            let Some(project) = host::project_of(&path) else { continue };
-            let Ok(root) = project.root() else { continue };
-            wanted.entry(root).or_insert(project);
-        }
-        for project in wanted.values() {
-            self.ensure_project_index(project, ctx);
-        }
-        if scheduled {
-            let fresh: BTreeSet<String> = wanted.into_keys().collect();
-            self.refresh_loaded_projects(&fresh, ctx);
-        }
-    }
-
     fn run_command(&mut self, id: &str, _ctx: &Invocation, _arg: Option<&str>) -> Result<Option<String>, Error> {
         Err(Error::NotFound(format!("command {id}")))
     }
@@ -2548,182 +2477,100 @@ mod tests {
         assert!(to[0].path.ends_with("IspSignBusiInfoMapper_ext.xml"), "{:?}", to[0].path);
     }
 
-    /// The mapper XML a dependency jar holds.
-    const JAR_XML: &str =
-        "<mapper namespace=\"com.acme.UserMapper\">\n  <select id=\"findById\">select 1</select>\n</mapper>\n";
-
-    /// A host with two open projects and one jar holding a mapper.
-    fn two_projects() -> MockHost {
+    /// The statement the project's XML does not hold is in a dependency jar:
+    /// the host's classpath index finds it.
+    #[test]
+    fn classpath_query_finds_the_statement_in_a_dependency_jar() {
         let host = MockHost::install();
-        host.set_project_root(Some("/one"));
-        host.add_project("/two");
-        host.set_build_artifacts(vec![BuildArtifact { path: "/m2/a.jar".into(), stamp: "1:100".into() }]);
-        host.set_build_artifact_entries(vec![ArtifactEntry {
-            artifact_path: "/m2/a.jar".into(),
-            entry_path: "mapper/UserMapper.xml".into(),
-            text: Some(JAR_XML.into()),
-        }]);
-        host
-    }
-
-    /// Nine jars, each with its own mapper: the scan takes more than one
-    /// step.
-    fn nine_jars(host: &MockHost) {
-        let artifacts: Vec<BuildArtifact> =
-            (0..9).map(|i| BuildArtifact { path: format!("/m2/a{i}.jar"), stamp: "1:100".into() }).collect();
-        let entries: Vec<ArtifactEntry> = (0..9)
-            .map(|i| ArtifactEntry {
-                artifact_path: format!("/m2/a{i}.jar"),
-                entry_path: format!("mapper/M{i}.xml"),
-                text: Some(format!(
-                    "<mapper namespace=\"com.acme.M{i}\">\n  <select id=\"findById\">select {i}</select>\n</mapper>\n"
-                )),
-            })
-            .collect();
-        host.set_build_artifacts(artifacts);
-        host.set_build_artifact_entries(entries);
-    }
-
-    /// The event of a file names its project: only that project is indexed.
-    #[test]
-    fn project_lazy_index_indexes_only_the_project_of_the_event() {
-        let host = two_projects();
-        let mut n = Navigator::default();
-        n.activate(&host.context("openidea.mybatis")).unwrap();
-        for _ in 0..6 {
-            n.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
-        }
-
-        assert_eq!(n.index.loaded(), ["/one"], "only the project of the event is indexed");
-        // The other project was not indexed: only the manifest and the jar of
-        // the first one are stored.
-        assert_eq!(host.storage().len(), 2, "{:?}", host.storage().keys());
-        // The index of the event's project holds the jar's mapper.
-        assert_eq!(n.index.find("/one", "com.acme.UserMapper", "findById").len(), 1);
-        assert!(n.index.find("/two", "com.acme.UserMapper", "findById").is_empty());
-    }
-
-    /// The events of one project start one step of its scan.
-    #[test]
-    fn project_lazy_index_starts_one_step_for_the_events_of_a_project() {
-        let host = two_projects();
-        let mut n = Navigator::default();
-        n.handle_events(
-            &[
-                Event::FileOpened("/one/src/main/java/A.java".into()),
-                Event::FileSaved("/one/src/main/resources/mapper/UserMapper.xml".into()),
-            ],
-            &host.invocation(),
+        host.add_file(
+            "uccb-isp-application-batch/src/main/java/cn/com/uccb/isp/batch/step/IspOrgRevamegMigrateStep.java",
+            STEP_JAVA,
         );
-        assert_eq!(host.tasks().len(), 1, "the events of one project start one task");
+        host.add_file(
+            "uccb-isp-application-business/src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java",
+            REPOSITORY_JAVA,
+        );
+        // The project's XML holds the namespace, but not the statement.
+        host.add_file("uccb-isp-application-batch/src/main/resources/mapper/IspSignBusiInfoMapper.xml", STUB_XML);
+        host.add_file("pom.xml", "<project/>");
+        let files: Vec<(&'static str, &'static str)> =
+            vec![(STEP_PATH, STEP_JAVA), (REPOSITORY_PATH, REPOSITORY_JAVA), (STUB_XML_PATH, STUB_XML)];
+        host.on_search(move |query, _| {
+            let mut matches = Vec::new();
+            let found: Vec<(&str, &str)> = if query.include.first().map(String::as_str) == Some("**/*.xml") {
+                // The namespace search: the files that name the namespace.
+                let namespace = query.pattern.split(r#"["']"#).nth(1).unwrap_or_default().replace('\\', "");
+                files
+                    .iter()
+                    .copied()
+                    .filter(|(path, _)| path.ends_with(".xml"))
+                    .filter(|(_, text)| text.contains(&format!("namespace=\"{namespace}\"")))
+                    .collect()
+            } else {
+                // The statement search: the files that spell the id.
+                let ids: Vec<String> = query.pattern.split('|').map(|id| id.replace('\\', "")).collect();
+                files
+                    .iter()
+                    .copied()
+                    .filter(|(path, _)| path.ends_with(".java"))
+                    .filter(|(_, text)| text.lines().any(|line| ids.iter().any(|id| line.contains(id))))
+                    .collect()
+            };
+            for (path, text) in found {
+                let line =
+                    text.lines().position(|l| l.contains("updateByPkNo") || l.contains("namespace=")).unwrap_or(0);
+                matches.push(TextMatch {
+                    location: Location {
+                        path: path.into(),
+                        range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
+                    },
+                    line: String::new(),
+                });
+            }
+            Ok(TextSearch { matches, limit_hit: false })
+        });
+        // The jar holds the statement the project's XML misses.
+        host.set_build_artifacts(vec![BuildArtifact { path: "/m2/mapper.jar".into(), stamp: "1:100".into() }]);
+        host.set_build_artifact_entries(vec![ArtifactEntry {
+            artifact_path: "/m2/mapper.jar".into(),
+            entry_path: "mapper/IspSignBusiInfoMapper.xml".into(),
+            text: Some(BUSINESS_XML.into()),
+        }]);
+        host.on_classpath_search(|query, _| {
+            // The host answers the entries of the jars whose text matches.
+            assert!(query.regex, "{query:?}");
+            assert!(query.pattern.contains(&escape_pattern("com.dcits.cisp.entity.IspSignBusiInfo")), "{query:?}");
+            assert!(query.pattern.contains(&escape_pattern("updateByPkNo")), "{query:?}");
+            let mut matches = Vec::new();
+            for (line, text) in BUSINESS_XML.lines().enumerate() {
+                if text.contains("namespace=") || text.contains("updateByPkNo") {
+                    matches.push(TextMatch {
+                        location: Location {
+                            path: "/m2/mapper.jar!/mapper/IspSignBusiInfoMapper.xml".into(),
+                            range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
+                        },
+                        line: String::new(),
+                    });
+                }
+            }
+            Ok(TextSearch { matches, limit_hit: false })
+        });
 
-        // A file that is neither Java nor XML is not the plugin's business.
-        n.handle_events(&[Event::FileOpened("/one/notes.txt".into())], &host.invocation());
-        assert_eq!(host.tasks().len(), 1, "a file that is not Java or XML is ignored");
-    }
+        // The host's index answers the entry that holds the statement.
+        let project = host::projects().unwrap().remove(0);
+        let found =
+            Navigator::classpath_xml_for_statement(&project, "com.dcits.cisp.entity.IspSignBusiInfo", "updateByPkNo");
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "/m2/mapper.jar!/mapper/IspSignBusiInfoMapper.xml");
+        assert_eq!(found[0].2, parse_xml(BUSINESS_XML).statements[0].range);
 
-    /// The schedule checks the projects that are loaded, not every open one.
-    #[test]
-    fn project_lazy_index_checks_only_the_loaded_projects_on_schedule() {
-        let host = two_projects();
+        // The call on the repository jumps to the statement of the jar.
         let mut n = Navigator::default();
-        // Nothing is loaded yet: there is nothing to check.
-        n.handle_events(&[Event::Scheduled], &host.invocation());
-        assert!(host.tasks().is_empty(), "the schedule does not load a project");
-
-        for _ in 0..6 {
-            n.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
-        }
-        n.handle_events(&[Event::Scheduled], &host.invocation());
-        assert_eq!(host.tasks().len(), 7, "the schedule checks the loaded project");
-        assert_eq!(n.index.loaded(), ["/one"], "the project that was never used is not checked");
-    }
-
-    /// The plugin listens to the Java and XML files of every project.
-    #[test]
-    fn project_lazy_index_subscribes_to_the_java_and_xml_files() {
-        let host = MockHost::install();
-        let mut n = Navigator::default();
-        n.activate(&host.context("openidea.mybatis")).unwrap();
-        let subs = host.path_subscriptions();
-        assert_eq!(subs["file-opened"], ["**/*.java", "**/*.xml"]);
-        assert_eq!(subs["file-saved"], ["**/*.java", "**/*.xml"]);
-        assert!(host.subscriptions().contains(&EventKind::Scheduled), "the schedule is subscribed");
-        assert!(host.subscriptions().contains(&EventKind::CaretMoved), "the caret is subscribed");
-    }
-
-    /// The providers read the index; they never build it.
-    #[test]
-    fn project_lazy_index_leaves_the_scan_to_the_events() {
-        let host = two_projects();
-        let mut n = Navigator::default();
-        let java = doc("/one/src/main/java/com/acme/UserMapper.java", "java", JAVA);
-        let _markers = n.line_markers(&java);
-        assert!(host.tasks().is_empty(), "a provider call does not scan the classpath");
-        assert!(n.index.loaded().is_empty(), "a provider call does not load a project");
-    }
-
-    /// The events continue the scan: it never starts again.
-    #[test]
-    fn project_lazy_index_continues_the_scan_with_the_next_event() {
-        let host = MockHost::install();
-        host.set_project_root(Some("/one"));
-        nine_jars(&host);
-        let mut n = Navigator::default();
-
-        // The events drive the scan to its end: a scan that started again
-        // with every event would never reach the last jar.
-        let mut events = 0;
-        while n.index.find("/one", "com.acme.M8", "findById").is_empty() {
-            n.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
-            events += 1;
-            assert!(events < 20, "the scan does not end");
-        }
-        // The project is marked as indexing until the scan is done.
-        assert!(!n.indexing.contains("/one"), "the scan is done");
-        // The index holds the mapper of every jar.
-        assert_eq!(n.index.find("/one", "com.acme.M0", "findById").len(), 1);
-    }
-
-    /// The caret that came to rest in a file of the project scans its
-    /// classpath; a caret that is still moving does not.
-    #[test]
-    fn project_lazy_index_follows_a_settled_caret() {
-        let host = two_projects();
-        let mut n = Navigator::default();
-        let caret = |settled: bool| Event::Other {
-            kind: "caret-moved".into(),
-            data: format!(r#"{{"path":"/one/src/main/java/A.java","line":1,"col":0,"settled":{settled}}}"#),
-        };
-
-        // A caret that is still moving says nothing about the file.
-        n.handle_events(&[caret(false)], &host.invocation());
-        assert!(host.tasks().is_empty(), "a moving caret is not a signal");
-
-        // The caret that came to rest is.
-        for _ in 0..6 {
-            n.handle_events(&[caret(true)], &host.invocation());
-        }
-        assert!(!host.tasks().is_empty(), "the settled caret starts the scan");
-        assert_eq!(n.index.loaded(), ["/one"]);
-    }
-
-    /// The schedule restores the projects a previous session loaded.
-    #[test]
-    fn project_lazy_index_checks_the_stored_projects_on_schedule() {
-        let host = two_projects();
-        let mut first = Navigator::default();
-        for _ in 0..6 {
-            first.handle_events(&[Event::FileOpened("/one/src/main/java/A.java".into())], &host.invocation());
-        }
-        assert!(!host.tasks().is_empty());
-
-        // A new instance: the index of the project is in the storage only.
-        let mut n = Navigator::default();
-        for _ in 0..6 {
-            n.handle_events(&[Event::Scheduled], &host.invocation());
-        }
-        assert!(!host.tasks().is_empty(), "the schedule restores the stored project");
-        assert_eq!(n.index.loaded(), ["/one"]);
+        let step = doc(STEP_PATH, "java", STEP_JAVA);
+        let at = Position::new(10, column(STEP_JAVA, 10, "updateAfairByPkNo"));
+        let to = n.definition(&step, at);
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert_eq!(to[0].path, "/m2/mapper.jar!/mapper/IspSignBusiInfoMapper.xml");
+        assert_eq!(to[0].range.start, Position::new(2, column(BUSINESS_XML, 2, "updateByPkNo")));
     }
 }
