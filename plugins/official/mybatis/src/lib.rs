@@ -45,7 +45,24 @@ const MAX_CLASSPATH_ENTRIES: u32 = 10_000;
 const ENTRY_GLOB: &str = "**/*.xml";
 /// The parsed XMLs kept at once (the least used one is dropped).
 const MAX_PARSED_XML: usize = 64;
+/// How long a parsed XML is kept before the file is asked about again: the
+/// statements of one mapper are looked up in a row, and a host round trip
+/// for each of them is what an editor call's deadline cannot afford.
+const PARSED_XML_TTL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
 const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
+
+/// The parsed XML of a file: the parse, the stamp of the file it came from
+/// and when it was read.
+struct ParsedXml {
+    /// How often it was used (the least used one is dropped).
+    uses: u64,
+    /// The stamp of the file when it was read.
+    stamp: FileStamp,
+    /// The parsed XML.
+    xml: MapperXml,
+    /// When it was read: the parse is kept for [`PARSED_XML_TTL`].
+    at: Instant,
+}
 
 /// The size and the modification time of a file: what says whether its
 /// content changed since it was read.
@@ -840,7 +857,7 @@ pub struct Navigator {
     /// The parsed XML of a file, by its path: the stamp says whether the
     /// file changed since it was read, the use counter says which one to
     /// drop when too many are kept.
-    parsed_xml: BTreeMap<String, (u64, FileStamp, MapperXml)>,
+    parsed_xml: BTreeMap<String, ParsedXml>,
     /// The use counter of the parsed XMLs.
     uses: u64,
     /// How often the plugin looked for a file and read one (the tests watch
@@ -904,24 +921,33 @@ impl Navigator {
     }
 
     /// The XML of `path`, parsed: the file is read once and its parse kept
-    /// while the file does not change, so the statements of one mapper do not
-    /// read and parse the same file again and again.
+    /// for [`PARSED_XML_TTL`], so the statements of one mapper do not read,
+    /// parse and ask about the same file again and again.
     fn read_mapper(&mut self, project: &Project, path: &str) -> Option<MapperXml> {
+        // The parse is still good: the file is not even asked about.
+        if let Some((at, xml)) = self.parsed_xml.get(path).map(|entry| (entry.at, entry.xml.clone()))
+            && at.elapsed() < PARSED_XML_TTL
+        {
+            self.touch(path);
+            return Some(xml);
+        }
+        // The keep is over: the file is asked about, and read again when it
+        // changed.
         #[cfg(test)]
         {
             self.host_calls.stats += 1;
         }
         let stamp = project.stat(path).ok().map(|s| FileStamp { size: s.size, modified: s.modified });
         if let Some(stamp) = stamp
-            && let Some((_, cached, xml)) = self.parsed_xml.get(path)
-            && *cached == stamp
+            && let Some(entry) = self.parsed_xml.get(path)
+            && entry.stamp == stamp
         {
-            let xml = xml.clone();
-            self.uses += 1;
-            let use_id = self.uses;
+            // The file did not change: the parse is kept.
+            let xml = entry.xml.clone();
             if let Some(entry) = self.parsed_xml.get_mut(path) {
-                entry.0 = use_id;
+                entry.at = Instant::now();
             }
+            self.touch(path);
             return Some(xml);
         }
         #[cfg(test)]
@@ -930,19 +956,28 @@ impl Navigator {
         }
         let text = project.read_file(path).ok()?;
         let xml = parse_xml(&text);
-        if let Some(stamp) = stamp {
-            self.uses += 1;
-            let use_id = self.uses;
-            self.parsed_xml.insert(path.to_owned(), (use_id, stamp, xml.clone()));
-            if self.parsed_xml.len() > MAX_PARSED_XML {
-                let oldest =
-                    self.parsed_xml.iter().min_by_key(|(_, (use_id, _, _))| *use_id).map(|(path, _)| path.clone());
-                if let Some(oldest) = oldest {
-                    self.parsed_xml.remove(&oldest);
-                }
+        self.uses += 1;
+        let use_id = self.uses;
+        let stamp = stamp.unwrap_or(FileStamp { size: 0, modified: None });
+        self.parsed_xml
+            .insert(path.to_owned(), ParsedXml { uses: use_id, stamp, xml: xml.clone(), at: Instant::now() });
+        if self.parsed_xml.len() > MAX_PARSED_XML {
+            let oldest = self.parsed_xml.iter().min_by_key(|(_, entry)| entry.uses).map(|(path, _)| path.clone());
+            if let Some(oldest) = oldest {
+                self.parsed_xml.remove(&oldest);
             }
         }
         Some(xml)
+    }
+
+    /// Counts one more use of the parsed XML of `path`, so the least used
+    /// one is the one dropped when too many are kept.
+    fn touch(&mut self, path: &str) {
+        self.uses += 1;
+        let use_id = self.uses;
+        if let Some(entry) = self.parsed_xml.get_mut(path) {
+            entry.uses = use_id;
+        }
     }
     /// The XML mapping `namespace`: the cached path while it still maps it
     /// (reading it tells), else the XML named like the interface
@@ -3244,9 +3279,41 @@ mod tests {
         host.add_file("pom.xml", "<project/>");
         let mut n = Navigator::default();
         let path = "/project/src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java";
+        let started = std::time::Instant::now();
         let markers = n.line_markers(&doc(path, "java", &java));
+        eprintln!("the plugin's own work for a hundred methods: {:?}", started.elapsed());
         assert_eq!(markers.len(), 100, "every method names a statement");
         assert_eq!(n.host_calls.finds, 1, "the file names are asked once for the namespace");
+        assert_eq!(n.host_calls.stats, 1, "the file is asked about once for the whole call");
         assert_eq!(n.host_calls.reads, 1, "the mapper XML is read once");
+    }
+
+    /// The parsed XML is kept for a short while: the file is not asked
+    /// about again while the keep lasts, and a file that changed is read
+    /// again when the keep is over.
+    #[test]
+    fn the_parsed_xml_is_kept_until_the_file_changes() {
+        let host = MockHost::install();
+        host.add_file("src/main/resources/mapper/UserMapper.xml", XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let project = host::projects().unwrap().remove(0);
+        assert!(n.read_mapper(&project, "/project/src/main/resources/mapper/UserMapper.xml").is_some());
+        assert_eq!(n.host_calls.stats, 1);
+        assert_eq!(n.host_calls.reads, 1);
+        // The keep lasts: the file is not even asked about.
+        assert!(n.read_mapper(&project, "/project/src/main/resources/mapper/UserMapper.xml").is_some());
+        assert_eq!(n.host_calls.stats, 1, "the keep spares the host a round trip");
+        assert_eq!(n.host_calls.reads, 1);
+        // The keep is over: the file is asked about, and read again when it
+        // changed.
+        std::thread::sleep(PARSED_XML_TTL + Duration::from_millis(10));
+        let changed = XML.replace("findById", "findByKey");
+        host.add_file("src/main/resources/mapper/UserMapper.xml", &changed);
+        let xml = n.read_mapper(&project, "/project/src/main/resources/mapper/UserMapper.xml").unwrap();
+        assert_eq!(n.host_calls.stats, 2, "the keep is over: the file is asked about");
+        assert_eq!(n.host_calls.reads, 2, "the file changed: it is read again");
+        let ids: Vec<&str> = xml.statements.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(ids, ["findByKey", "insert", ""]);
     }
 }
