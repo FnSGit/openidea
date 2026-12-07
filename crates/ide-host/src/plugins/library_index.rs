@@ -1110,7 +1110,7 @@ mod fix_round_four_tests {
         assert_eq!(reused.matches.len(), 1, "unchanged a.jar text is reused without rereading its file");
         let changed = indexer.search_classpath_text(&root, &query("beta-new"), 10, || None).unwrap();
         assert_eq!(changed.matches.len(), 1, "the changed jar's new text is indexed");
-        let old = indexer.search_classpath_text(&root, &query(">beta<"), 10, || None).unwrap();
+        let old = indexer.search_classpath_text(&root, &query("namespace=\"beta\""), 10, || None).unwrap();
         assert!(old.matches.is_empty(), "the changed jar's old text is gone");
     }
 

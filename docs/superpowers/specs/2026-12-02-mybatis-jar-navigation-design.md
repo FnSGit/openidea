@@ -237,7 +237,7 @@ sqlSession.selectOne("com.acme.Mapper.selectById", param)
 Classpath XML：
 
 - 宿主在项目构建模型可用时启动原生后台索引，只扫描已解析依赖 JAR 中的 XML 文本；插件不持有 classpath 索引状态。
-- 宿主按 artifact `stamp` 增量刷新，并将已完成索引缓存到项目 cache 目录；IDE 重启后优先复用未变化条目。
+- 宿主按 artifact `stamp` 增量刷新，并将已完成索引缓存到插件 cache 目录（按项目 key，LRU 4 个项目，项目关闭时清理）；IDE 重启后优先复用未变化条目。
 - 插件通过 `search-classpath-text` 按 `namespace` 查询依赖 JAR XML，再通过 `artifact-entries` 读取命中 XML 解析 statement id/range。
 - 后台索引未就绪时查询返回空结果，项目 XML 导航立即可用；后续查询命中缓存。
 - 索引刷新、持久化和清理都在原生宿主后台执行，provider 只做快速查询。
@@ -269,14 +269,14 @@ JAR XML 文档：
 ### 7.7 性能与缓存
 
 - 宿主后台线程按项目懒加载，只处理新增或指纹变化的依赖 JAR；插件激活和 provider 请求不触发同步扫描。
-- 已完成索引缓存在项目 cache 目录，按 artifact stamp 校验；未变化 JAR 不重新解析。
+- 已完成索引缓存在插件 cache 目录，按 artifact stamp 校验；未变化 JAR 不重新解析。
 - 后台任务可取消，刷新失败保留上一份有效索引；插件查询永远不等扫描。
 - Java 类型源码、Repository 方法和项目 XML 查询结果使用有界 TTL 缓存；不修改 `documentIndexers`。
 
 ### 7.8 安全
 
 - 仅 `build.read` + trusted project 可访问 artifact API 和 classpath 文本索引。
-- 索引缓存由宿主写入项目 cache 目录，插件不需要 `storage`、`events` 或外部路径 watch。
+- 索引缓存由宿主写入插件 cache 目录（按项目 key，LRU 4，项目关闭清理），插件不需要 `storage`、`events` 或外部路径 watch。
 - artifact 路径必须属于当前项目已解析依赖集合。
 - 归档 entry 不允许路径逃逸。
 - 读取受大小、数量、总文本限制；宿主索引缓存受项目 cache 配额限制。

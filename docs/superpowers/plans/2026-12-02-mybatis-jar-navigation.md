@@ -17,7 +17,7 @@
 - artifact API 需要 `build.read` 与 trusted project；不申请 `fs.read`。
 - 插件只需要 `project.read`、`build.read`；不申请 `storage`、`events` 或 `fs.read`。
 - classpath 文本索引由原生宿主后台按项目懒加载，首次只扫描新增或指纹变化的 JAR。
-- 已完成索引缓存到项目 cache 目录；插件查询不等待后台扫描，刷新失败保留上一份有效索引。
+- 已完成索引缓存到插件 cache 目录（按项目 key，LRU 4，项目关闭清理）；插件查询不等待后台扫描，刷新失败保留上一份有效索引。
 - JAR entry 路径必须拒绝空路径、绝对路径和 `..`；单条目最多 16 MiB，单次总文本最多 32 MiB。
 - 所有位置使用 UTF-16 行列；路径使用 IPC 分隔符。
 - 官方插件组件受 WIT 变化影响，最终需重建并更新 `dist/plugin.wasm.sources`。
@@ -323,7 +323,7 @@ Commit: `feat(mybatis): navigate repository statements to project xml`
 - Produces:
   - WIT `build.search-classpath-text(project, query, limit) -> text-search`
   - `Project::search_classpath_text(&self, query: &TextQuery, limit: u32) -> Result<TextSearch, Error>`
-  - 原生后台 `LibraryIndexer`：按项目 root + artifact stamp 增量刷新，缓存写入项目 cache 目录，查询不等待扫描。
+  - 原生后台 `LibraryIndexer`：按项目 root + artifact stamp 增量刷新，缓存写入插件 cache 目录（按项目 key，LRU 4，项目关闭清理），查询不等待扫描。
 
 - [ ] **Step 1: 写宿主后台索引失败测试**
 
@@ -345,7 +345,7 @@ Expected: FAIL，模块/API 不存在。
 
 - 使用原生线程或 tokio blocking task 扫描已解析 artifact 的 XML entry。
 - 以 artifact `stamp` 为缓存 key，未变化 JAR 不重新解析。
-- 已完成索引写入项目 cache 目录；重启后按 stamp 校验复用。
+- 已完成索引写入插件 cache 目录（按项目 key，LRU 4，项目关闭清理）；重启后按 stamp 校验复用。
 - 刷新失败保留上一份有效索引；查询只读内存缓存，不等待后台任务。
 - 限制缓存大小与 entry 数量，禁止路径逃逸。
 
