@@ -45,11 +45,25 @@ const MAX_CLASSPATH_ENTRIES: u32 = 10_000;
 const ENTRY_GLOB: &str = "**/*.xml";
 /// The parsed XMLs kept at once (the least used one is dropped).
 const MAX_PARSED_XML: usize = 64;
+/// The documents whose line markers are kept (the least asked one is
+/// dropped).
+const MAX_MARKER_DOCS: usize = 8;
 /// How long a parsed XML is kept before the file is read again: the
 /// statements of one mapper are looked up in a row, and a host round trip
 /// for each of them is what an editor call's deadline cannot afford.
 const PARSED_XML_TTL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
 const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
+
+/// The line markers of a document: the version they were computed for and
+/// the markers themselves.
+struct Markers {
+    /// How often they were asked for (the least asked one is dropped).
+    uses: u64,
+    /// The document version they were computed for.
+    version: u64,
+    /// The markers.
+    markers: Vec<LineMarker>,
+}
 
 /// The parsed XML of a file: the parse and when it was read.
 struct ParsedXml {
@@ -846,7 +860,11 @@ pub struct Navigator {
     /// counter says which one to drop when too many are kept, and the next
     /// call clears them because the editor buffer, not the disk, is the text.
     parsed_xml: BTreeMap<String, ParsedXml>,
-    /// The use counter of the parsed XMLs.
+    /// The line markers of the documents, by their path: the editor asks for
+    /// them again and again, and computing them resolves every statement of
+    /// the file.
+    line_markers: BTreeMap<String, Markers>,
+    /// The use counter of the parsed XMLs and the line markers.
     uses: u64,
     /// How often the plugin looked for a file and read one (the tests watch
     /// them: a mapper's statements must not look again and again).
@@ -1643,11 +1661,27 @@ fn wanted(name: &Named, at: Option<Position>) -> bool {
 }
 impl Providers for Navigator {
     fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
+        // The markers of this version are kept: the editor asks for them
+        // again and again, and computing them resolves every statement of
+        // the file — more than an editor call's deadline can afford. A new
+        // version is a new text, so the markers are computed again.
+        if let Some(entry) = self.line_markers.get(&doc.path)
+            && entry.version == doc.version
+        {
+            let markers = entry.markers.clone();
+            self.uses += 1;
+            let use_id = self.uses;
+            if let Some(entry) = self.line_markers.get_mut(&doc.path) {
+                entry.uses = use_id;
+            }
+            return markers;
+        }
         // The parsed XMLs of the last call are dropped: the editor's buffer
         // may hold another text than the disk, and only a new read tells.
         self.parsed_xml.clear();
         let icon = if doc.language == "xml" { "implementing" } else { "implemented" };
-        self.links(doc, None)
+        let markers: Vec<LineMarker> = self
+            .links(doc, None)
             .into_iter()
             .map(|(n, target, tip)| LineMarker {
                 line: n.range.start.line,
@@ -1655,7 +1689,18 @@ impl Providers for Navigator {
                 tooltip: format!("Go to {tip}"),
                 target: Some(target),
             })
-            .collect()
+            .collect();
+        self.uses += 1;
+        let use_id = self.uses;
+        self.line_markers
+            .insert(doc.path.clone(), Markers { uses: use_id, version: doc.version, markers: markers.clone() });
+        if self.line_markers.len() > MAX_MARKER_DOCS {
+            let oldest = self.line_markers.iter().min_by_key(|(_, entry)| entry.uses).map(|(path, _)| path.clone());
+            if let Some(oldest) = oldest {
+                self.line_markers.remove(&oldest);
+            }
+        }
+        markers
     }
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
@@ -3341,6 +3386,34 @@ mod tests {
         assert_eq!(markers.len(), 100, "every method names a statement");
         assert_eq!(n.host_calls.finds, 1, "the file names are asked once for the namespace");
         assert_eq!(n.host_calls.reads, 1, "the mapper XML is read once");
+    }
+
+    /// The line markers of a document are kept for its version: the editor
+    /// asks for them again and again, and computing them resolves every
+    /// statement of the file.
+    #[test]
+    fn the_line_markers_are_kept_for_the_document_version() {
+        let (java, xml) = hundred_methods();
+        let host = MockHost::install();
+        host.add_file("src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java", &java);
+        host.add_file("src/main/resources/mapper/IspSignBusiInfoMapper_ext.xml", &xml);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let path = "/project/src/main/java/cn/com/uccb/isp/repository/IspSignBusiInfoRepository.java";
+        let document = doc(path, "java", &java);
+        let markers = n.line_markers(&document);
+        assert_eq!(markers.len(), 100, "{:?}", markers.len());
+        assert_eq!(n.host_calls.statements, 100, "every statement is resolved once");
+        // The same version: the markers are kept, nothing is resolved again.
+        let again = n.line_markers(&document);
+        assert_eq!(again.len(), 100, "{:?}", again.len());
+        assert_eq!(n.host_calls.statements, 100, "the markers are kept for the version");
+        // A new version is a new text: the markers are computed again.
+        let mut newer = document.clone();
+        newer.version += 1;
+        let recomputed = n.line_markers(&newer);
+        assert_eq!(recomputed.len(), 100, "{:?}", recomputed.len());
+        assert_eq!(n.host_calls.statements, 200, "a new version is computed again");
     }
 
     /// The definition under the cursor resolves only that statement: a
