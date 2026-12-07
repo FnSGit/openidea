@@ -2874,9 +2874,7 @@ impl HostApi for PluginApi {
         if !workspace.trusted(root) {
             return Err(HostError::Denied("project is not trusted".into()));
         }
-        Ok(self.shared.library_index.search_classpath_text(root, &query, limit, || {
-            workspace.build_artifacts(root).ok()
-        }))
+        self.shared.library_index.search_classpath_text(root, &query, limit, || workspace.build_artifacts(root).ok())
     }
 
     fn build_artifacts(&self, root: &Path) -> Result<Vec<ide_plugin::BuildArtifact>, HostError> {

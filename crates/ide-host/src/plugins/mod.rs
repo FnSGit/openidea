@@ -792,6 +792,7 @@ impl PluginHost {
             self.restrict_project(root);
             return;
         }
+        self.refresh_library_index(root);
         let _guard = self.lifecycle.lock();
         let dirs = package_dirs(&ide_core::project_dir::path(root, "plugins"));
         let stale: Vec<String> = self

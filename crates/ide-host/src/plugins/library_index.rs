@@ -17,10 +17,8 @@ const MAX_ARTIFACTS: usize = 256;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_ENTRY_BYTES: u64 = 16 << 20;
 const MAX_PROJECT_BYTES: usize = 32 << 20;
-const MAX_MATCHES: u32 = 10_000;
 const MAX_RESULT_BYTES: usize = 32 << 20;
 const MAX_LINE_CHARS: usize = 4096;
-const MAX_PROJECTS: usize = 4;
 const CACHE_VERSION: u32 = 2;
 
 fn artifact_key(path: &str) -> String {
@@ -119,10 +117,8 @@ impl LibraryIndexer {
         if artifacts.len() > MAX_ARTIFACTS {
             return Err(HostError::Invalid(format!("too many artifacts: at most {MAX_ARTIFACTS}")));
         }
-        let requested: Vec<ArtifactStamp> = artifacts
-            .iter()
-            .map(|a| ArtifactStamp { path: a.path.clone(), stamp: a.stamp.clone() })
-            .collect();
+        let requested: Vec<ArtifactStamp> =
+            artifacts.iter().map(|a| ArtifactStamp { path: a.path.clone(), stamp: a.stamp.clone() }).collect();
         let cache_file = self.cache_file(root);
         let generation = {
             let mut inner = self.inner.write();
@@ -202,15 +198,44 @@ impl LibraryIndexer {
         if self.is_superseded(&root, generation) {
             return;
         }
-        state.refresh.state = RefreshState::Idle;
-        state.refresh.handle = None;
-        if let Ok(index) = result {
-            let _ = fs::create_dir_all(cache_file.parent().unwrap_or(Path::new(".")));
-            let _ = write_index(&cache_file, &index);
+        let result = build_index(&root, &requested, previous.as_deref());
+        if self.is_superseded(&root, generation) {
+            return;
+        }
+        let index = match result {
+            Ok(index) => Arc::new(index),
+            Err(_) => {
+                self.finish_refresh(&root, generation);
+                return;
+            }
+        };
+        // Disk I/O runs with only the writer map locked, never the data lock.
+        {
+            let inner = self.inner.read();
+            let mut writers = inner.writers.lock();
+            writers.insert(root.clone(), index.clone());
+        }
+        if self.is_superseded(&root, generation) {
+            let inner = self.inner.read();
+            let mut writers = inner.writers.lock();
+            writers.remove(&root);
+            return;
+        }
+        let _ = fs::create_dir_all(cache_file.parent().unwrap_or(Path::new(".")));
+        let _ = write_index(&cache_file, &index);
+        {
+            let mut inner = self.inner.write();
+            let Some(state) = inner.projects.get_mut(&root) else { return };
+            if state.generation != generation {
+                return;
+            }
             state.index = index;
             state.refresh.state = RefreshState::Idle;
             state.refresh.handle = None;
         }
+        let inner = self.inner.read();
+        let mut writers = inner.writers.lock();
+        writers.remove(&root);
     }
 
     fn is_superseded(&self, root: &Path, generation: u64) -> bool {
@@ -282,10 +307,8 @@ impl LibraryIndexer {
     }
 
     fn stamps_changed(&self, root: &Path, artifacts: &[BuildArtifact]) -> bool {
-        let current: Vec<ArtifactStamp> = artifacts
-            .iter()
-            .map(|a| ArtifactStamp { path: a.path.clone(), stamp: a.stamp.clone() })
-            .collect();
+        let current: Vec<ArtifactStamp> =
+            artifacts.iter().map(|a| ArtifactStamp { path: a.path.clone(), stamp: a.stamp.clone() }).collect();
         self.inner.read().projects.get(root).is_some_and(|s| s.requested != current)
     }
 }
@@ -349,7 +372,8 @@ fn build_index(
                     pending.push(child);
                     continue;
                 }
-                if !child.ends_with(".xml") || entry.size > MAX_ENTRY_BYTES || !allowed.contains(artifact.path.as_str()) {
+                if !child.ends_with(".xml") || entry.size > MAX_ENTRY_BYTES || !allowed.contains(artifact.path.as_str())
+                {
                     continue;
                 }
                 if entries >= MAX_ENTRIES || cached.bytes >= MAX_PROJECT_BYTES {
@@ -396,8 +420,7 @@ impl Matcher {
             if !query.case_sensitive {
                 pattern = format!("(?i){pattern}");
             }
-            let re = regex_lite::Regex::new(&pattern)
-                .map_err(|e| HostError::Invalid(format!("invalid regex: {e}")))?;
+            let re = regex_lite::Regex::new(&pattern).map_err(|e| HostError::Invalid(format!("invalid regex: {e}")))?;
             Ok(Self::Regex(re))
         } else {
             let needle = if query.case_sensitive { query.pattern.clone() } else { query.pattern.to_ascii_lowercase() };
@@ -491,11 +514,8 @@ mod tests {
         }
         zip.finish().unwrap();
         let meta = fs::metadata(&path).unwrap();
-        let stamp = format!(
-            "{}:{}",
-            meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis(),
-            meta.len()
-        );
+        let stamp =
+            format!("{}:{}", meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis(), meta.len());
         BuildArtifact { path: path.to_string_lossy().into_owned(), stamp }
     }
 
@@ -562,10 +582,8 @@ mod tests {
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
         indexer.refresh_artifacts(&root, &[good]).unwrap();
         wait_until(&indexer, &root, false);
-        let missing = BuildArtifact {
-            path: tmp.path().join("missing.jar").to_string_lossy().into_owned(),
-            stamp: "9:9".into(),
-        };
+        let missing =
+            BuildArtifact { path: tmp.path().join("missing.jar").to_string_lossy().into_owned(), stamp: "9:9".into() };
         indexer.refresh_artifacts(&root, &[missing]).unwrap();
         wait_until(&indexer, &root, false);
         let found = indexer.search_classpath_text(&root, &query("good"), 10, || None).unwrap();
@@ -685,5 +703,4 @@ mod tests {
         assert_eq!(hits.matches[0].location.range.start.col, 5000);
         assert!(hits.matches[0].line.chars().count() <= 4096, "preview is clipped");
     }
-
 }
