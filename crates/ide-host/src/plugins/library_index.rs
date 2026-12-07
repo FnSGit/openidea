@@ -58,6 +58,10 @@ impl CachedIndex {
     fn is_valid(&self, root: &Path) -> bool {
         self.version == CACHE_VERSION && self.root == root.to_string_lossy()
     }
+
+    fn is_default(&self) -> bool {
+        self.artifacts.is_empty() && self.bytes == 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,26 +228,26 @@ impl LibraryIndexer {
                 return;
             }
         };
-        let _ = fs::create_dir_all(cache_file.parent().unwrap_or(Path::new(".")));
-        let _ = write_index(&cache_file, &index);
         {
             let mut inner = self.inner.write();
-            let publish = inner.projects.get_mut(&root).is_some_and(|s| s.generation == generation);
-            if publish {
-                let state = inner.projects.get_mut(&root).unwrap();
-                state.index = index;
-                state.loaded = true;
+            let Some(state) = inner.projects.get_mut(&root) else {
+                self.finish_refresh(&root, generation);
+                return;
+            };
+            if state.generation != generation {
+                return;
             }
-            if publish {
-                let state = inner.projects.get_mut(&root).unwrap();
-                state.refresh.state = RefreshState::Idle;
-                state.refresh.handle = None;
-            }
+            let _ = fs::create_dir_all(cache_file.parent().unwrap_or(Path::new(".")));
+            let _ = write_index(&cache_file, &index);
+            state.index = index;
+            state.loaded = true;
+            state.refresh.state = RefreshState::Idle;
+            state.refresh.handle = None;
         }
     }
 
     fn is_superseded(&self, root: &Path, generation: u64) -> bool {
-        self.inner.read().projects.get(root).is_some_and(|s| s.generation != generation)
+        self.inner.read().projects.get(root).is_none_or(|s| s.generation != generation)
     }
 
     fn finish_refresh(&self, root: &Path, generation: u64) {
@@ -327,7 +331,7 @@ impl LibraryIndexer {
     /// Releases the data lock, then evicts least-recently-used projects and
     /// persists their completed snapshots.
     fn evict_if_needed(&self) {
-        let victims: Vec<(PathBuf, Arc<CachedIndex>, PathBuf)> = {
+        let victims: Vec<(PathBuf, Arc<CachedIndex>)> = {
             let mut inner = self.inner.write();
             if inner.projects.len() <= MAX_PROJECTS {
                 return;
@@ -339,18 +343,26 @@ impl LibraryIndexer {
                 .take(inner.projects.len() - MAX_PROJECTS)
                 .filter_map(|(_, root)| {
                     let state = inner.projects.get(&root)?;
-                    if state.refresh.state == RefreshState::Running {
+                    if state.refresh.state == RefreshState::Running || !state.loaded {
                         return None;
                     }
-                    let state = inner.projects.remove(&root)?;
-                    let file = inner.cache_dir.join(format!("{}.json", artifact_key(&root.to_string_lossy())));
-                    Some((root, state.index, file))
+                    inner.projects.remove(&root).map(|state| (root, state.index))
                 })
                 .collect()
         };
-        for (_, index, file) in victims {
-            let _ = write_index(&file, &index);
+        if victims.is_empty() {
+            return;
         }
+        let indexer = self.clone();
+        let _ = std::thread::Builder::new().name("plugin-library-index-evict".into()).spawn(move || {
+            for (root, index) in victims {
+                if index.is_default() {
+                    continue;
+                }
+                let file = indexer.cache_file(&root);
+                let _ = write_index(&file, &index);
+            }
+        });
     }
 
     fn stamps_changed(&self, root: &Path, artifacts: &[BuildArtifact]) -> bool {
@@ -457,24 +469,34 @@ enum Matcher {
     Regex(regex_lite::Regex),
 }
 
+fn is_flag_only_prefix(pattern: &str) -> bool {
+    let Some(body) = pattern.strip_prefix("(?") else { return false };
+    let Some(end) = body.find(')') else { return false };
+    let flags = &body[..end];
+    !flags.is_empty() && flags.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'+')
+}
+
 impl Matcher {
     fn new(query: &TextQuery) -> Result<Self, HostError> {
         if query.regex {
             let mut pattern = query.pattern.clone();
             if query.whole_word {
-                // Inline flags must stay at the front of the expression.
-                let (flags, body) = if pattern.starts_with("(?") {
-                    if let Some(end) = pattern.find(')') {
-                        (pattern[..=end].to_owned(), pattern[end + 1..].to_owned())
-                    } else {
-                        (String::new(), pattern.clone())
-                    }
+                // Only a leading flag-only group such as `(?i)` or `(?i-m)`
+                // may be hoisted. Groups like `(?:foo|bar)` and `(?i:foo)`
+                // must be wrapped whole, keeping the leading word boundary.
+                let (flags, body) = if is_flag_only_prefix(&pattern) {
+                    let end = pattern.find(')').unwrap();
+                    (pattern[..=end].to_owned(), pattern[end + 1..].to_owned())
                 } else {
                     (String::new(), pattern.clone())
                 };
                 pattern = format!(r"{flags}\b(?:{body})\b");
             }
-            if !query.case_sensitive && !pattern.starts_with("(?i") {
+            if !query.case_sensitive
+                && !pattern.starts_with("(?i)")
+                && !pattern.starts_with("(?i:")
+                && !pattern.starts_with("(?i-")
+            {
                 pattern = format!("(?i){pattern}");
             }
             let re = regex_lite::Regex::new(&pattern).map_err(|e| HostError::Invalid(format!("invalid regex: {e}")))?;
@@ -561,6 +583,10 @@ mod tests {
     use std::sync::{Condvar, Mutex as StdMutex};
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
+    fn query(text: &str) -> TextQuery {
+        TextQuery { pattern: text.into(), ..TextQuery::default() }
+    }
+
     fn jar(dir: &Path, name: &str, entries: &[(&str, &str)]) -> BuildArtifact {
         let path = dir.join(name);
         let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
@@ -574,10 +600,6 @@ mod tests {
         let stamp =
             format!("{}:{}", meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis(), meta.len());
         BuildArtifact { path: path.to_string_lossy().into_owned(), stamp }
-    }
-
-    fn query(text: &str) -> TextQuery {
-        TextQuery { pattern: text.into(), ..TextQuery::default() }
     }
 
     fn wait_until(indexer: &LibraryIndexer, root: &Path, refreshing: bool) {
@@ -738,7 +760,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "order order mountain\n")]);
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
-        indexer.refresh_artifacts(&root, &[artifact]).unwrap();
+        indexer.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
         wait_until(&indexer, &root, false);
         let many = indexer.search_classpath_text(&root, &query("order"), 10, || None).unwrap();
         assert_eq!(many.matches.len(), 2, "both matches on one line are returned");
@@ -785,6 +807,10 @@ mod fix_round_two_tests {
     use std::io::Write;
     use std::time::{Duration, Instant, UNIX_EPOCH};
 
+    fn query(text: &str) -> TextQuery {
+        TextQuery { pattern: text.into(), ..TextQuery::default() }
+    }
+
     fn jar(dir: &Path, name: &str, entries: &[(&str, &str)]) -> BuildArtifact {
         let path = dir.join(name);
         let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
@@ -798,10 +824,6 @@ mod fix_round_two_tests {
         let stamp =
             format!("{}:{}", meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis(), meta.len());
         BuildArtifact { path: path.to_string_lossy().into_owned(), stamp }
-    }
-
-    fn query(text: &str) -> TextQuery {
-        TextQuery { pattern: text.into(), ..TextQuery::default() }
     }
 
     #[test]
@@ -959,5 +981,79 @@ mod fix_round_two_more_tests {
             .search_classpath_text(&root, &TextQuery { pattern: "needle".into(), ..TextQuery::default() }, 1, || None)
             .unwrap();
         assert!(found.limit_hit, "a one-match limit over two matches reports limit_hit");
+    }
+}
+
+#[cfg(test)]
+mod fix_round_three_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    fn jar(dir: &Path, name: &str, entries: &[(&str, &str)]) -> BuildArtifact {
+        let path = dir.join(name);
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, text) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let stamp =
+            format!("{}:{}", meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis(), meta.len());
+        BuildArtifact { path: path.to_string_lossy().into_owned(), stamp }
+    }
+
+    fn idle(indexer: &LibraryIndexer, root: &Path) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while indexer.inner.read().projects.get(root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            assert!(Instant::now() < until, "refresh did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn regex_whole_word_wraps_groups_but_hoists_flag_only_prefixes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "foo barfoobar bar FOOBAR\n")]);
+        let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
+        indexer.refresh_artifacts(&root, &[artifact]).unwrap();
+        idle(&indexer, &root);
+        let case = |pattern: &str, word: bool| TextQuery {
+            pattern: pattern.into(),
+            regex: true,
+            whole_word: word,
+            case_sensitive: true,
+            ..TextQuery::default()
+        };
+        let hits = indexer.search_classpath_text(&root, &case(r"(?:foo|bar)", true), 10, || None).unwrap();
+        assert_eq!(hits.matches.len(), 2, "non-capturing group is wrapped as a whole");
+        let hits = indexer.search_classpath_text(&root, &case(r"(?i:foo)", true), 10, || None).unwrap();
+        assert_eq!(hits.matches.len(), 1, "scoped flag group is wrapped as a whole");
+        let hits = indexer.search_classpath_text(&root, &case("(?i)foo", true), 10, || None).unwrap();
+        assert_eq!(hits.matches.len(), 1, "flag-only prefix is hoisted and remains case-insensitive");
+    }
+
+    #[test]
+    fn lru_persists_only_loaded_indexes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("library-index");
+        let indexer = LibraryIndexer::new(cache.clone());
+        let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper/>")]);
+        for i in 0..5 {
+            let root = tmp.path().join(format!("p{i}"));
+            fs::create_dir_all(&root).unwrap();
+            // Four projects are never refreshed: they have default empty indexes.
+            if i == 4 {
+                indexer.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
+                idle(&indexer, &root);
+            }
+        }
+        // The five LRU transitions must not write default indexes over valid files.
+        let file = cache.join(format!("{}.json", artifact_key(&tmp.path().join("p0").to_string_lossy())));
+        assert!(!file.exists(), "an unloaded default index is never persisted");
     }
 }

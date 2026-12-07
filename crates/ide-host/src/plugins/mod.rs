@@ -2071,6 +2071,7 @@ impl PluginHost {
     /// targets and run configurations, and delivers
     /// `project-closed` to subscribed plugins.
     pub fn project_closed(&self, root: &Path, window: &str) {
+        self.shared.library_index.project_closed(root);
         self.shared.close_project_generation(root);
         self.shared.external_watches.remove_project(root);
         self.withdraw_project_run_targets(root);
