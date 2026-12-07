@@ -12,7 +12,7 @@
 use openidea_plugin::providers::{CompletionItem, CompletionKind, Document, LineMarker, Providers};
 use openidea_plugin::text::{offset, position};
 use openidea_plugin::{
-    Error, Invocation, Location, Plugin, Position, Project, Range, TextQuery, host, register_plugin,
+    Error, Invocation, Location, LogLevel, Plugin, Position, Project, Range, TextQuery, host, register_plugin,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -893,21 +893,22 @@ impl Navigator {
     /// statement `id` of `namespace`: the entry's path, its XML and the
     /// statement's range.
     ///
-    /// The host's index of the jars' XML text finds the entries that name
-    /// the namespace or the statement; each of them is read and parsed, and
-    /// the ones that hold the statement are the answer.
+    /// The host's index of the jars' XML text finds the entries that name the
+    /// namespace; each of them is read and parsed, and the ones that hold
+    /// the statement are the answer.
     fn classpath_xml_for_statement(project: &Project, namespace: &str, id: &str) -> Vec<(String, MapperXml, Range)> {
         let query = TextQuery {
-            pattern: format!(
-                r#"namespace\s*=\s*["']{}["']|id\s*=\s*["']{}["']"#,
-                escape_pattern(namespace),
-                escape_pattern(id)
-            ),
+            pattern: format!(r#"namespace\s*=\s*["']{}["']"#, escape_pattern(namespace)),
             regex: true,
             case_sensitive: true,
             ..Default::default()
         };
         let Ok(found) = project.search_classpath_text(&query, MAX_CLASSPATH_MATCHES) else { return Vec::new() };
+        if found.limit_hit {
+            // The host's cap cut the answer short: what was found is returned,
+            // but the classpath is not searched completely.
+            host::log(LogLevel::Warn, &format!("the classpath of {namespace} is not searched completely"));
+        }
         // The entries the search found, by the jar they are in.
         let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for m in found.matches {
@@ -2477,6 +2478,19 @@ mod tests {
         assert!(to[0].path.ends_with("IspSignBusiInfoMapper_ext.xml"), "{:?}", to[0].path);
     }
 
+    /// Another mapper's XML: it names the namespace in a comment, so the
+    /// host's search finds the entry, but the statement it holds belongs to
+    /// another mapper.
+    const OTHER_XML: &str = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+        "<!-- <mapper namespace=\"com.dcits.cisp.entity.IspSignBusiInfo\"> -->\n",
+        "<mapper namespace=\"com.dcits.cisp.entity.OtherMapper\">\n",
+        "  <update id=\"updateByPkNo\">\n",
+        "    update other set biz_no = #{bizNo} where id = #{id}\n",
+        "  </update>\n",
+        "</mapper>\n"
+    );
+
     /// The statement the project's XML does not hold is in a dependency jar:
     /// the host's classpath index finds it.
     #[test]
@@ -2530,27 +2544,42 @@ mod tests {
             Ok(TextSearch { matches, limit_hit: false })
         });
         // The jar holds the statement the project's XML misses.
-        host.set_build_artifacts(vec![BuildArtifact { path: "/m2/mapper.jar".into(), stamp: "1:100".into() }]);
-        host.set_build_artifact_entries(vec![ArtifactEntry {
-            artifact_path: "/m2/mapper.jar".into(),
-            entry_path: "mapper/IspSignBusiInfoMapper.xml".into(),
-            text: Some(BUSINESS_XML.into()),
-        }]);
+        host.set_build_artifacts(vec![
+            BuildArtifact { path: "/m2/mapper.jar".into(), stamp: "1:100".into() },
+            BuildArtifact { path: "/m2/other.jar".into(), stamp: "1:100".into() },
+        ]);
+        host.set_build_artifact_entries(vec![
+            ArtifactEntry {
+                artifact_path: "/m2/mapper.jar".into(),
+                entry_path: "mapper/IspSignBusiInfoMapper.xml".into(),
+                text: Some(BUSINESS_XML.into()),
+            },
+            ArtifactEntry {
+                artifact_path: "/m2/other.jar".into(),
+                entry_path: "mapper/OtherMapper.xml".into(),
+                text: Some(OTHER_XML.into()),
+            },
+        ]);
         host.on_classpath_search(|query, _| {
             // The host answers the entries of the jars whose text matches.
             assert!(query.regex, "{query:?}");
             assert!(query.pattern.contains(&escape_pattern("com.dcits.cisp.entity.IspSignBusiInfo")), "{query:?}");
-            assert!(query.pattern.contains(&escape_pattern("updateByPkNo")), "{query:?}");
+            assert!(!query.pattern.contains(&escape_pattern("updateByPkNo")), "{query:?}");
             let mut matches = Vec::new();
-            for (line, text) in BUSINESS_XML.lines().enumerate() {
-                if text.contains("namespace=") || text.contains("updateByPkNo") {
-                    matches.push(TextMatch {
-                        location: Location {
-                            path: "/m2/mapper.jar!/mapper/IspSignBusiInfoMapper.xml".into(),
-                            range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
-                        },
-                        line: String::new(),
-                    });
+            for (artifact, entry, text) in [
+                ("/m2/mapper.jar", "mapper/IspSignBusiInfoMapper.xml", BUSINESS_XML),
+                ("/m2/other.jar", "mapper/OtherMapper.xml", OTHER_XML),
+            ] {
+                for (line, row) in text.lines().enumerate() {
+                    if row.contains("namespace=\"com.dcits.cisp.entity.IspSignBusiInfo\"") {
+                        matches.push(TextMatch {
+                            location: Location {
+                                path: format!("{artifact}!/{entry}"),
+                                range: Range::new(Position::new(line as u32, 0), Position::new(line as u32, 0)),
+                            },
+                            line: String::new(),
+                        });
+                    }
                 }
             }
             Ok(TextSearch { matches, limit_hit: false })
@@ -2572,5 +2601,47 @@ mod tests {
         assert_eq!(to.len(), 1, "{to:?}");
         assert_eq!(to[0].path, "/m2/mapper.jar!/mapper/IspSignBusiInfoMapper.xml");
         assert_eq!(to[0].range.start, Position::new(2, column(BUSINESS_XML, 2, "updateByPkNo")));
+    }
+
+    /// The project's XML holds the statement: the classpath is not asked.
+    #[test]
+    fn classpath_query_is_not_asked_when_the_project_holds_the_statement() {
+        let host = repository_setup();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let count = calls.clone();
+        host.on_classpath_search(move |_, _| {
+            count.set(count.get() + 1);
+            Ok(TextSearch { matches: Vec::new(), limit_hit: false })
+        });
+        let mut n = Navigator::default();
+        let step = doc(STEP_PATH, "java", STEP_JAVA);
+        let at = Position::new(10, column(STEP_JAVA, 10, "updateAfairByPkNo"));
+        let to = n.definition(&step, at);
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert!(to[0].path.ends_with("IspSignBusiInfoMapper_ext.xml"), "{:?}", to[0].path);
+        assert_eq!(calls.get(), 0, "the project XML holds the statement: the classpath is not asked");
+    }
+
+    /// A classpath search the host cut short is logged: the answer is not
+    /// the whole classpath.
+    #[test]
+    fn classpath_query_logs_a_classpath_that_was_not_searched_completely() {
+        let host = MockHost::install();
+        host.set_build_artifacts(vec![BuildArtifact { path: "/m2/mapper.jar".into(), stamp: "1:100".into() }]);
+        host.set_build_artifact_entries(vec![ArtifactEntry {
+            artifact_path: "/m2/mapper.jar".into(),
+            entry_path: "mapper/IspSignBusiInfoMapper.xml".into(),
+            text: Some(BUSINESS_XML.into()),
+        }]);
+        host.on_classpath_search(|_, _| Ok(TextSearch { matches: Vec::new(), limit_hit: true }));
+        let project = host::projects().unwrap().remove(0);
+        let found =
+            Navigator::classpath_xml_for_statement(&project, "com.dcits.cisp.entity.IspSignBusiInfo", "updateByPkNo");
+        assert!(found.is_empty(), "{found:?}");
+        assert!(
+            host.logs().iter().any(|(_, message)| message.contains("not searched completely")),
+            "{:?}",
+            host.logs()
+        );
     }
 }
