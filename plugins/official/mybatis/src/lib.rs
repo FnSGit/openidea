@@ -45,33 +45,21 @@ const MAX_CLASSPATH_ENTRIES: u32 = 10_000;
 const ENTRY_GLOB: &str = "**/*.xml";
 /// The parsed XMLs kept at once (the least used one is dropped).
 const MAX_PARSED_XML: usize = 64;
-/// How long a parsed XML is kept before the file is asked about again: the
+/// How long a parsed XML is kept before the file is read again: the
 /// statements of one mapper are looked up in a row, and a host round trip
 /// for each of them is what an editor call's deadline cannot afford.
 const PARSED_XML_TTL: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(2) };
 const STATEMENTS: [&str; 4] = ["select", "insert", "update", "delete"];
 
-/// The parsed XML of a file: the parse, the stamp of the file it came from
-/// and when it was read.
+/// The parsed XML of a file: the parse and when it was read.
 struct ParsedXml {
     /// How often it was used (the least used one is dropped).
     uses: u64,
-    /// The stamp of the file when it was read.
-    stamp: FileStamp,
     /// The parsed XML.
     xml: MapperXml,
     /// When it was read: the parse is kept for [`PARSED_XML_TTL`].
     at: Instant,
 }
-
-/// The size and the modification time of a file: what says whether its
-/// content changed since it was read.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    size: u64,
-    modified: Option<u64>,
-}
-
 /// A named thing and where its name is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Named {
@@ -866,14 +854,13 @@ pub struct Navigator {
     host_calls: HostCalls,
 }
 
-/// How often the plugin looked for a file, read one, asked for its stamp
-/// and resolved a statement.
+/// How often the plugin looked for a file, read one and resolved a
+/// statement.
 #[cfg(test)]
 #[derive(Default)]
 struct HostCalls {
     finds: usize,
     reads: usize,
-    stats: usize,
     /// The statements the plugin resolved.
     statements: usize,
 }
@@ -901,16 +888,25 @@ impl Navigator {
         }
         let simple = namespace.rsplit('.').next().unwrap_or(namespace);
         // A Java name only: anything else would be read as a glob.
-        let mut paths = Vec::new();
+        let mut paths: Vec<String> = Vec::new();
         if !simple.is_empty() && simple.chars().all(ident) {
             #[cfg(test)]
             {
                 self.host_calls.finds += 1;
             }
-            for glob in [format!("**/{simple}Mapper*.xml"), format!("**/{simple}*.xml")] {
-                paths = project.find_files(&glob, MAX_MAPPERS).unwrap_or_default();
-                if !paths.is_empty() {
-                    break;
+            // The canonical name first, then the mapper's name, then the
+            // broader ones: a variant that sorts earlier (`UserMapper-old.xml`)
+            // must not win over `UserMapper.xml`.
+            for glob in [
+                format!("**/{simple}.xml"),
+                format!("**/{simple}Mapper.xml"),
+                format!("**/{simple}Mapper*.xml"),
+                format!("**/{simple}*.xml"),
+            ] {
+                for path in project.find_files(&glob, MAX_MAPPERS).unwrap_or_default() {
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
                 }
             }
         }
@@ -923,35 +919,22 @@ impl Navigator {
     }
 
     /// The XML of `path`, parsed: the file is read once and its parse kept
-    /// for [`PARSED_XML_TTL`], so the statements of one mapper do not read,
-    /// parse and ask about the same file again and again.
+    /// for [`PARSED_XML_TTL`], so the statements of one mapper do not read
+    /// and parse the same file again and again.
+    ///
+    /// Only the read tells what the file holds: the editor's buffer is
+    /// served instead of the disk, and an unsaved edit leaves the disk's
+    /// stamp unchanged. So a parse is kept only as long as it was read, and
+    /// the cache lives for one provider call (the providers clear it).
     fn read_mapper(&mut self, project: &Project, path: &str) -> Option<MapperXml> {
-        // The parse is still good: the file is not even asked about.
+        // The parse is still good: the file is not even read again.
         if let Some((at, xml)) = self.parsed_xml.get(path).map(|entry| (entry.at, entry.xml.clone()))
             && at.elapsed() < PARSED_XML_TTL
         {
             self.touch(path);
             return Some(xml);
         }
-        // The keep is over: the file is asked about, and read again when it
-        // changed.
-        #[cfg(test)]
-        {
-            self.host_calls.stats += 1;
-        }
-        let stamp = project.stat(path).ok().map(|s| FileStamp { size: s.size, modified: s.modified });
-        if let Some(stamp) = stamp
-            && let Some(entry) = self.parsed_xml.get(path)
-            && entry.stamp == stamp
-        {
-            // The file did not change: the parse is kept.
-            let xml = entry.xml.clone();
-            if let Some(entry) = self.parsed_xml.get_mut(path) {
-                entry.at = Instant::now();
-            }
-            self.touch(path);
-            return Some(xml);
-        }
+        // The keep is over: the file is read again.
         #[cfg(test)]
         {
             self.host_calls.reads += 1;
@@ -960,9 +943,7 @@ impl Navigator {
         let xml = parse_xml(&text);
         self.uses += 1;
         let use_id = self.uses;
-        let stamp = stamp.unwrap_or(FileStamp { size: 0, modified: None });
-        self.parsed_xml
-            .insert(path.to_owned(), ParsedXml { uses: use_id, stamp, xml: xml.clone(), at: Instant::now() });
+        self.parsed_xml.insert(path.to_owned(), ParsedXml { uses: use_id, xml: xml.clone(), at: Instant::now() });
         if self.parsed_xml.len() > MAX_PARSED_XML {
             let oldest = self.parsed_xml.iter().min_by_key(|(_, entry)| entry.uses).map(|(path, _)| path.clone());
             if let Some(oldest) = oldest {
@@ -1662,6 +1643,9 @@ fn wanted(name: &Named, at: Option<Position>) -> bool {
 }
 impl Providers for Navigator {
     fn line_markers(&mut self, doc: &Document) -> Vec<LineMarker> {
+        // The parsed XMLs of the last call are dropped: the editor's buffer
+        // may hold another text than the disk, and only a new read tells.
+        self.parsed_xml.clear();
         let icon = if doc.language == "xml" { "implementing" } else { "implemented" };
         self.links(doc, None)
             .into_iter()
@@ -1675,6 +1659,9 @@ impl Providers for Navigator {
     }
 
     fn definition(&mut self, doc: &Document, at: Position) -> Vec<Location> {
+        // The parsed XMLs of the last call are dropped: the editor's buffer
+        // may hold another text than the disk, and only a new read tells.
+        self.parsed_xml.clear();
         // Only the name under the cursor is resolved: the links of the whole
         // document would read the project's files for every name in it.
         let mut out: Vec<Location> = self.links(doc, Some(at)).into_iter().map(|(_, l, _)| l).collect();
@@ -1699,6 +1686,9 @@ impl Providers for Navigator {
     }
 
     fn completion(&mut self, doc: &Document, at: Position, _trigger: Option<&str>) -> Vec<CompletionItem> {
+        // The parsed XMLs of the last call are dropped: the editor's buffer
+        // may hold another text than the disk, and only a new read tells.
+        self.parsed_xml.clear();
         if doc.language == "java" {
             if let Some(items) = self.result_map_completion(doc, at) {
                 return items;
@@ -3350,7 +3340,6 @@ mod tests {
         eprintln!("the plugin's own work for a hundred methods: {:?}", started.elapsed());
         assert_eq!(markers.len(), 100, "every method names a statement");
         assert_eq!(n.host_calls.finds, 1, "the file names are asked once for the namespace");
-        assert_eq!(n.host_calls.stats, 1, "the file is asked about once for the whole call");
         assert_eq!(n.host_calls.reads, 1, "the mapper XML is read once");
     }
 
@@ -3379,32 +3368,101 @@ mod tests {
         );
     }
 
-    /// The parsed XML is kept for a short while: the file is not asked
-    /// about again while the keep lasts, and a file that changed is read
-    /// again when the keep is over.
+    /// The parsed XML is kept for a short while: the file is not read again
+    /// while the keep lasts, and it is read again when the keep is over.
     #[test]
-    fn the_parsed_xml_is_kept_until_the_file_changes() {
+    fn the_parsed_xml_is_kept_until_the_keep_is_over() {
         let host = MockHost::install();
         host.add_file("src/main/resources/mapper/UserMapper.xml", XML);
         host.add_file("pom.xml", "<project/>");
         let mut n = Navigator::default();
         let project = host::projects().unwrap().remove(0);
         assert!(n.read_mapper(&project, "/project/src/main/resources/mapper/UserMapper.xml").is_some());
-        assert_eq!(n.host_calls.stats, 1);
         assert_eq!(n.host_calls.reads, 1);
-        // The keep lasts: the file is not even asked about.
+        // The keep lasts: the file is not read again.
         assert!(n.read_mapper(&project, "/project/src/main/resources/mapper/UserMapper.xml").is_some());
-        assert_eq!(n.host_calls.stats, 1, "the keep spares the host a round trip");
-        assert_eq!(n.host_calls.reads, 1);
-        // The keep is over: the file is asked about, and read again when it
-        // changed.
+        assert_eq!(n.host_calls.reads, 1, "the keep spares the host a round trip");
+        // The keep is over: the file is read again, and the new text is seen.
         std::thread::sleep(PARSED_XML_TTL + Duration::from_millis(10));
         let changed = XML.replace("findById", "findByKey");
         host.add_file("src/main/resources/mapper/UserMapper.xml", &changed);
         let xml = n.read_mapper(&project, "/project/src/main/resources/mapper/UserMapper.xml").unwrap();
-        assert_eq!(n.host_calls.stats, 2, "the keep is over: the file is asked about");
-        assert_eq!(n.host_calls.reads, 2, "the file changed: it is read again");
+        assert_eq!(n.host_calls.reads, 2, "the keep is over: the file is read again");
         let ids: Vec<&str> = xml.statements.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(ids, ["findByKey", "insert", ""]);
+    }
+
+    /// The editor's buffer is newer than the disk: the next call must see
+    /// it. The disk's stamp does not change with an unsaved edit, so a parse
+    /// kept by the stamp alone would answer with the old text.
+    #[test]
+    fn an_unsaved_edit_of_the_mapper_xml_is_seen() {
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+        // The file on the disk holds the first statement only.
+        let on_disk =
+            XML.replace("  <insert id=\"insert\">\n    insert into users values (#{user})\n  </insert>\n", "");
+        host.add_file("src/main/resources/mapper/UserMapper.xml", &on_disk);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+        let at = Position::new(7, column(JAVA, 7, "insert"));
+        // The disk holds no statement for the method: nothing to jump to.
+        assert!(n.definition(&java, at).is_empty());
+        // The editor holds the statement: the next call must see it, even
+        // though the disk did not change.
+        host.open_editor("/project/src/main/resources/mapper/UserMapper.xml", "xml", XML, &[]);
+        let to = n.definition(&java, at);
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert!(to[0].path.ends_with("UserMapper.xml"), "{to:?}");
+        assert_eq!(to[0].range.start, parse_xml(XML).statements[1].range.start);
+    }
+
+    /// A mapper interface with one method, for the change of a statement id.
+    const KEY_JAVA: &str = "package com.acme;\n\npublic interface UserMapper {\n    User findByKey(Long id);\n}\n";
+
+    /// A saved change of the same length leaves the disk's stamp as it was:
+    /// the plugin must still see the new id.
+    #[test]
+    fn a_saved_change_of_the_same_length_is_seen() {
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserMapper.java", KEY_JAVA);
+        // The disk holds the old id; it is as long as the new one.
+        let on_disk = XML.replace("findById", "findByOld");
+        host.add_file("src/main/resources/mapper/UserMapper.xml", &on_disk);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", KEY_JAVA);
+        let at = Position::new(3, column(KEY_JAVA, 3, "findByKey"));
+        // The disk holds no statement for the method: nothing to jump to.
+        assert!(n.definition(&java, at).is_empty());
+        // The file is saved with the new id: the next call must see it, even
+        // though its size did not change.
+        let saved = XML.replace("findById", "findByKey");
+        host.add_file("src/main/resources/mapper/UserMapper.xml", &saved);
+        let to = n.definition(&java, at);
+        assert_eq!(to.len(), 1, "{to:?}");
+        assert!(to[0].path.ends_with("UserMapper.xml"), "{to:?}");
+    }
+
+    /// The canonical mapper XML wins over a variant that sorts before it.
+    #[test]
+    fn the_canonical_mapper_xml_wins_over_an_earlier_variant() {
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/UserMapper.java", JAVA);
+        host.add_file("src/main/resources/mapper/UserMapper.xml", XML);
+        // The variant sorts before the canonical file and holds the same
+        // namespace.
+        host.add_file("src/main/resources/mapper/UserMapper-old.xml", XML);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let java = doc("/project/src/main/java/com/acme/UserMapper.java", "java", JAVA);
+        let markers = n.line_markers(&java);
+        assert_eq!(markers.len(), 2, "{markers:?}");
+        assert_eq!(
+            markers[0].target.as_ref().unwrap().path,
+            "/project/src/main/resources/mapper/UserMapper.xml",
+            "the canonical file is the first candidate"
+        );
     }
 }
