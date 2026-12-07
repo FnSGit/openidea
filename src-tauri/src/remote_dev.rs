@@ -89,6 +89,8 @@ pub struct Connection {
     session: Option<Arc<ide_ssh::Session>>,
     /// How to reach a dev container's ports; `None` for SSH and WSL.
     exec: Option<Arc<ide_remote::container_tunnel::Exec>>,
+    /// Marks a dev container's container as open in a window for as long as the connection lives.
+    _attached: Option<ide_host::devcontainer::AttachedContainer>,
     /// Remote ports forwarded to this machine (Ports tool window), by host (`None`: the remote
     /// host itself) and remote port.
     forwards: Mutex<Vec<(ForwardKey, Forward)>>,
@@ -126,6 +128,30 @@ pub struct Connections {
     /// The connect attempt allowed to publish for each window. A later connect, or a
     /// disconnect, supersedes an attempt that is still starting the server.
     attempts: Mutex<HashMap<String, u64>>,
+    /// Windows whose current connect attempt is still running (`remote_connect` in flight).
+    connecting: Arc<Mutex<HashMap<String, u64>>>,
+}
+
+/// Tracks an in-flight `remote_connect` attempt and clears it when the connect finishes or aborts.
+pub struct ConnectAttempt {
+    id: u64,
+    window: String,
+    connecting: Arc<Mutex<HashMap<String, u64>>>,
+}
+
+impl ConnectAttempt {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for ConnectAttempt {
+    fn drop(&mut self) {
+        let mut connecting = self.connecting.lock();
+        if connecting.get(&self.window).copied() == Some(self.id) {
+            connecting.remove(&self.window);
+        }
+    }
 }
 
 impl Connection {
@@ -155,7 +181,7 @@ impl Connection {
     /// This machine's decision about the project (`None`: none yet). A dev container is its local
     /// folder's project, trusted before it was started.
     pub fn trusted_here(&self, trust: &ide_host::trust::TrustStore) -> Option<bool> {
-        match trust.remote_decision(&self.location()) {
+        match trust.remote_decision(&self.target_key(), &self.root) {
             Ok(Some(decision)) => Some(decision),
             Ok(None) => match &self.target {
                 RemoteTarget::DevContainer { folder, .. } => {
@@ -167,9 +193,9 @@ impl Connection {
         }
     }
 
-    /// The key of this project's decisions on this machine.
-    fn location(&self) -> String {
-        serde_json::to_string(&(&self.target, &self.root)).unwrap_or_default()
+    /// The target of this project's decisions on this machine, as JSON.
+    fn target_key(&self) -> String {
+        serde_json::to_string(&self.target).unwrap_or_default()
     }
 }
 
@@ -198,14 +224,24 @@ impl Connections {
     }
 
     /// Starts a connect for `window`. An older attempt can no longer publish.
-    pub fn begin(&self, window: &str) -> u64 {
-        self.bump(window)
+    pub fn begin(&self, window: &str) -> ConnectAttempt {
+        let mut attempts = self.attempts.lock();
+        let next = attempts.get(window).copied().unwrap_or(0).wrapping_add(1);
+        attempts.insert(window.to_owned(), next);
+        self.connecting.lock().insert(window.to_owned(), next);
+        ConnectAttempt { id: next, window: window.to_owned(), connecting: self.connecting.clone() }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn is_connecting(&self, window: &str) -> bool {
+        self.connecting.lock().contains_key(window)
     }
 
     fn bump(&self, window: &str) -> u64 {
         let mut attempts = self.attempts.lock();
         let next = attempts.get(window).copied().unwrap_or(0).wrapping_add(1);
         attempts.insert(window.to_owned(), next);
+        self.connecting.lock().remove(window);
         next
     }
 
@@ -221,6 +257,11 @@ impl Connections {
             old.forwards.lock().clear();
         }
         true
+    }
+
+    /// Invalidates an in-flight connect attempt without dropping an already-active connection.
+    pub fn cancel(&self, window: &str) {
+        self.bump(window);
     }
 
     pub fn disconnect(&self, window: &str) {
@@ -374,17 +415,27 @@ struct ClientHandler {
     taken_over: Arc<AtomicBool>,
 }
 
+impl ClientHandler {
+    /// Whether this machine trusts the connection's project. Until it does, the server may not
+    /// reach this machine's plugin keychain, OAuth listeners or plugin UI.
+    fn trusted(&self) -> bool {
+        self.connection
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|c| c.trusted_here(&self.app.state::<AppState>().host.trust) == Some(true))
+    }
+}
+
 impl Handler for ClientHandler {
+    fn trace_payloads(&self) -> bool {
+        false
+    }
+
     fn on_notification(&self, method: &str, params: Value) {
         match method {
             "event" => match serde_json::from_value::<EventMessage>(params) {
                 Ok(m) => {
-                    let trusted = self
-                        .connection
-                        .get()
-                        .and_then(std::sync::Weak::upgrade)
-                        .is_some_and(|c| c.trusted_here(&self.app.state::<AppState>().host.trust) == Some(true));
-                    if ide_host::rpc::client_accepts(&m.event, trusted) {
+                    if ide_host::rpc::client_accepts(&m.event, self.trusted()) {
                         // The server's windows are this window.
                         let _ = m.window;
                         TauriSink { app: self.app.clone(), window: Some(self.window.clone()) }.emit(m.event);
@@ -393,7 +444,7 @@ impl Handler for ClientHandler {
                 Err(e) => tracing::warn!("remote event: {e}"),
             },
             // Plugin code of this window's project runs on the server.
-            ide_host::plugins::remote_host::EVENT_NOTIFICATION => {
+            ide_host::plugins::remote_host::EVENT_NOTIFICATION if self.trusted() => {
                 match serde_json::from_value::<ide_host::plugins::remote_host::PluginEventMessage>(params) {
                     Ok(m) if ide_host::plugins::remote_host::forwarded(&m.event) => {
                         crate::commands::plugin::deliver_to(&self.window, m.event)
@@ -425,6 +476,9 @@ impl Handler for ClientHandler {
                 Ok(Value::Null)
             }
             // A remote plugin's request header needs a secret from this machine's keychain.
+            SECRET_REQUEST | SECRET_WRITE | AUTH_REQUEST if !self.trusted() => {
+                Err((ide_jsonrpc::codes::INVALID_REQUEST, "Project is in Restricted Mode".into()))
+            }
             SECRET_REQUEST => {
                 let r: SecretRequest =
                     serde_json::from_value(params).map_err(|e| (ide_jsonrpc::codes::INVALID_PARAMS, e.to_string()))?;
@@ -738,6 +792,7 @@ pub async fn remote_connect(
     });
     let tail = crate::remote_wsl::Tail::default();
     let mut exec = None;
+    let mut attached = None;
     let (peer, session, host, title_tag) = match &target {
         RemoteTarget::Ssh { config: id } => {
             let config = state.ssh.config(id)?;
@@ -774,6 +829,8 @@ pub async fn remote_connect(
             let (peer, root, run) =
                 crate::remote_container::connect(&state, folder, config, replace, handler, &tail, &progress).await?;
             path = root;
+            // The MCP tools leave this container alone while a window is open in it.
+            attached = Some(state.host.dev_containers_attached.hold(run.container()));
             exec = Some(Arc::new(run));
             let name = std::path::Path::new(folder)
                 .file_name()
@@ -828,7 +885,6 @@ pub async fn remote_connect(
     if !server_path(&root) {
         return Err(IdeError::invalid(format!("openidea-server opened an unexpected project folder: {root}")));
     }
-    let _ = window.set_title(&format!("{} [{title_tag}]", project.display_name));
     let connection = Arc::new(Connection {
         peer,
         stopping: AtomicBool::new(false),
@@ -847,17 +903,19 @@ pub async fn remote_connect(
         forwards: Mutex::new(Vec::new()),
         web_forwards: Mutex::new(Vec::new()),
         exec,
+        _attached: attached,
     });
     let _ = connection_slot.set(Arc::downgrade(&connection));
     if let RemoteTarget::DevContainer { folder, config } = &target {
         forward_configured_ports(&connection, folder, config).await;
     }
-    if !state.remote_dev.publish(&label, attempt, connection.clone()) {
+    if !state.remote_dev.publish(&label, attempt.id(), connection.clone()) {
         tracing::debug!("{label}: remote connection superseded");
         connection.peer.kill();
         connection.forwards.lock().clear();
         return Err(IdeError::cancelled());
     }
+    let _ = window.set_title(&format!("{} [{title_tag}]", project.display_name));
     state.host.close_project(&label);
     state.host.mcp_reports.set_remote(&label, std::path::PathBuf::from(&connection.root));
     crate::window_groups::notify_changed(window.app_handle());
@@ -880,9 +938,24 @@ pub async fn remote_connect(
             auth_plugins.forget_remote_loopbacks(&auth_window);
             if !connection.stopping.load(Ordering::Acquire) || taken_over.load(Ordering::Acquire) {
                 let taken_over = taken_over.load(Ordering::Acquire);
-                tracing::info!(host = connection.host, taken_over, "remote backend disconnected");
-                TauriSink { app, window: Some(auth_window) }
-                    .emit(ide_core::IdeEvent::RemoteConnectionLost { host: connection.host.clone(), taken_over });
+                let local_data_dir = app.state::<AppState>().host.local_data_dir.clone();
+                let oom = if !taken_over { inspect_devcontainer_oom(&connection, &local_data_dir).await } else { None };
+                let current = app.state::<AppState>().remote_dev.get(&auth_window);
+                if !current.is_some_and(|c| Arc::ptr_eq(&c, &connection)) {
+                    return;
+                }
+                tracing::info!(
+                    host = connection.host,
+                    taken_over,
+                    oom_killed = oom.is_some(),
+                    "remote backend disconnected"
+                );
+                TauriSink { app, window: Some(auth_window) }.emit(ide_core::IdeEvent::RemoteConnectionLost {
+                    host: connection.host.clone(),
+                    taken_over,
+                    oom_message: oom.as_ref().map(|o| o.message.clone()),
+                    oom_config_path: oom.and_then(|o| o.config_path),
+                });
             }
         }
     });
@@ -998,6 +1071,134 @@ pub fn remote_current(window: Window, state: State<'_, AppState>) -> Option<Remo
     Some(c.snapshot())
 }
 
+/// Compares `hostRequirements` (`cpus`, `memory`, `storage`) in a local folder's `devcontainer.json`
+/// with this machine and the local Docker VM before building or starting the container.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn remote_devcontainer_check_requirements(
+    folder: String,
+    config: String,
+) -> IdeResult<ide_host::ops::devcontainer::HostRequirementsCheck> {
+    tokio::task::spawn_blocking(move || {
+        ide_host::ops::devcontainer::check_requirements(
+            std::path::Path::new(&folder),
+            &config,
+            &ide_docker::DockerEndpoint::Default,
+        )
+    })
+    .await
+    .map_err(|e| IdeError::internal(e.to_string()))?
+}
+
+/// Live limits, `docker stats` usage, configured limits, local override, pending limit removals,
+/// and OOM state for a dev container window. Runs on the desktop where the local Docker daemon
+/// lives; returns `None` for SSH / WSL windows.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub async fn remote_devcontainer_resources(
+    window: Window,
+    state: State<'_, AppState>,
+) -> IdeResult<Option<ide_host::ops::devcontainer::DevContainerResourceStatus>> {
+    let Some(c) = state.remote_dev.get(AppState::owner_window(window.label())) else {
+        return Ok(None);
+    };
+    let RemoteTarget::DevContainer { folder, config } = c.target.clone() else {
+        return Ok(None);
+    };
+    let container_id = c.exec.as_ref().map(|e| e.container().to_owned());
+    let local_data_dir = state.host.local_data_dir.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        ide_host::ops::devcontainer::inspect_status(
+            &local_data_dir,
+            &ide_docker::DockerEndpoint::Default,
+            std::path::Path::new(&folder),
+            &config,
+            container_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| IdeError::internal(e.to_string()))??;
+    Ok(Some(status))
+}
+
+/// Saves (or clears, when both are `None`) the per-project, per-machine local resource limit
+/// override and applies any positive limit changes live via `docker update` without touching
+/// `devcontainer.json` or Docker Compose files.
+#[desktop_command(trust = trusted)]
+#[tauri::command]
+#[specta::specta]
+pub async fn remote_devcontainer_set_limits(
+    window: Window,
+    state: State<'_, AppState>,
+    cpus: Option<f64>,
+    memory_bytes: Option<u64>,
+) -> IdeResult<ide_host::ops::devcontainer::DevContainerResourceStatus> {
+    let label = AppState::owner_window(window.label());
+    let c = state.remote_dev.get(label).ok_or_else(|| IdeError::unavailable("Remote project is disconnected"))?;
+    let RemoteTarget::DevContainer { folder, config } = c.target.clone() else {
+        return Err(IdeError::invalid("Resource limits can only be changed for a dev container window."));
+    };
+    let container_id = c.exec.as_ref().map(|e| e.container().to_owned());
+    let local_data_dir = state.host.local_data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        ide_host::ops::devcontainer::set_limits(
+            &local_data_dir,
+            &ide_docker::DockerEndpoint::Default,
+            std::path::Path::new(&folder),
+            &config,
+            container_id.as_deref(),
+            cpus,
+            memory_bytes,
+        )
+    })
+    .await
+    .map_err(|e| IdeError::internal(e.to_string()))?
+}
+
+/// Checks Docker's OOM flag after a disconnect, retrying once if the container is still running.
+async fn inspect_devcontainer_oom(
+    c: &Connection,
+    local_data_dir: &std::path::Path,
+) -> Option<ide_host::ops::devcontainer::DevContainerOomReport> {
+    let RemoteTarget::DevContainer { folder, config } = &c.target else { return None };
+    let container_id = c.exec.as_ref()?.container().to_owned();
+    let folder = std::path::PathBuf::from(folder);
+    let config = config.clone();
+    let local_data = local_data_dir.to_path_buf();
+    for attempt in 0..2 {
+        if attempt == 1 {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        let f = folder.clone();
+        let cfg = config.clone();
+        let cid = container_id.clone();
+        let ld = local_data.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let inspected = ide_docker::container_resource_inspect(&ide_docker::DockerEndpoint::Default, &cid).ok();
+            let running = inspected.as_ref().is_some_and(|i| i.oom.running);
+            let report = ide_host::ops::devcontainer::inspect_container_oom(
+                &ld,
+                &ide_docker::DockerEndpoint::Default,
+                &f,
+                &cfg,
+                &cid,
+            );
+            (running, report)
+        })
+        .await
+        .ok()?;
+        if let Some(report) = outcome.1 {
+            return Some(report);
+        }
+        if !outcome.0 {
+            return None;
+        }
+    }
+    None
+}
+
 /// This machine's trust decision for the window's remote project (see [`Connection::authorize`]).
 #[desktop_command(trust = always)]
 #[tauri::command]
@@ -1016,9 +1217,9 @@ pub fn remote_trust_status(window: Window, state: State<'_, AppState>) -> IdeRes
 #[desktop_command(trust = always)]
 #[tauri::command]
 #[specta::specta]
-pub fn remote_trust_set(window: Window, state: State<'_, AppState>, trusted: bool) -> IdeResult<()> {
+pub fn remote_trust_set(window: Window, state: State<'_, AppState>, trusted: bool, folder: bool) -> IdeResult<()> {
     let c = connection(&window, &state)?;
-    state.host.trust.decide_remote(&c.location(), trusted)?;
+    state.host.trust.decide_remote(&c.target_key(), &c.root, trusted, folder)?;
     if trusted {
         let plugins = state.plugins.clone();
         let label = AppState::owner_window(window.label()).to_owned();
@@ -1028,6 +1229,15 @@ pub fn remote_trust_set(window: Window, state: State<'_, AppState>, trusted: boo
         });
     }
     Ok(())
+}
+
+/// Forgets a trusted folder of the window's remote host on this machine.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub fn remote_trust_remove_location(window: Window, state: State<'_, AppState>, folder: String) -> IdeResult<()> {
+    let c = connection(&window, &state)?;
+    state.host.trust.remove_remote_location(&c.target_key(), &folder)
 }
 
 /// A port of the remote host reachable on this machine at `localhost:local_port`.
@@ -1223,6 +1433,14 @@ pub async fn remote_stop_forwarding(
         tunnel.close().await;
     }
     Ok(())
+}
+
+/// Cancels an in-flight `remote_connect` attempt without dropping an already-active remote session.
+#[desktop_command(trust = always)]
+#[tauri::command]
+#[specta::specta]
+pub fn remote_cancel_connect(window: Window, state: State<'_, AppState>) {
+    state.remote_dev.cancel(AppState::owner_window(window.label()));
 }
 
 #[desktop_command(trust = always)]
@@ -1615,6 +1833,7 @@ mod tests {
             next_channel: std::sync::atomic::AtomicU64::new(1),
             session: None,
             exec: None,
+            _attached: None,
             forwards: Mutex::new(Vec::new()),
             web_forwards: Mutex::new(Vec::new()),
         }
@@ -1626,16 +1845,64 @@ mod tests {
         let first = connections.begin("main");
         let second = connections.begin("main");
         let older = Arc::new(connected(RemoteTarget::Wsl { distro: "Ubuntu".into() }, "/home/me/old"));
-        assert!(!connections.publish("main", first, older.clone()));
+        assert!(!connections.publish("main", first.id(), older.clone()));
         assert!(connections.get("main").is_none());
         let newer = Arc::new(connected(RemoteTarget::Wsl { distro: "Ubuntu".into() }, "/home/me/new"));
-        assert!(connections.publish("main", second, newer.clone()));
+        assert!(connections.publish("main", second.id(), newer.clone()));
         assert!(Arc::ptr_eq(&connections.get("main").unwrap(), &newer));
         connections.disconnect("main");
         assert!(connections.get("main").is_none());
-        assert!(!connections.publish("main", second, newer.clone()));
+        assert!(!connections.publish("main", second.id(), newer.clone()));
         older.peer.kill();
         newer.peer.kill();
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_connect_attempt_keeps_an_existing_connection() {
+        let connections = Connections::default();
+        let active_attempt = connections.begin("main");
+        let active = Arc::new(connected(RemoteTarget::Ssh { config: "a".into() }, "/srv/a"));
+        assert!(connections.publish("main", active_attempt.id(), active.clone()));
+
+        let replacement_attempt = connections.begin("main");
+        connections.cancel("main");
+        assert!(Arc::ptr_eq(&connections.get("main").unwrap(), &active));
+
+        let replacement = Arc::new(connected(RemoteTarget::Ssh { config: "b".into() }, "/srv/b"));
+        assert!(!connections.publish("main", replacement_attempt.id(), replacement.clone()));
+        assert!(Arc::ptr_eq(&connections.get("main").unwrap(), &active));
+
+        active.peer.kill();
+        replacement.peer.kill();
+    }
+
+    #[test]
+    fn tracks_in_flight_connect_attempts_until_dropped_or_cancelled() {
+        let connections = Connections::default();
+        assert!(!connections.is_connecting("main"));
+
+        let first = connections.begin("main");
+        assert!(connections.is_connecting("main"));
+
+        // Dropping a superseded attempt must not clear the newer attempt's connecting state.
+        let second = connections.begin("main");
+        drop(first);
+        assert!(connections.is_connecting("main"));
+
+        drop(second);
+        assert!(!connections.is_connecting("main"));
+
+        let third = connections.begin("main");
+        assert!(connections.is_connecting("main"));
+        connections.cancel("main");
+        assert!(!connections.is_connecting("main"));
+        drop(third);
+
+        let fourth = connections.begin("main");
+        assert!(connections.is_connecting("main"));
+        connections.disconnect("main");
+        assert!(!connections.is_connecting("main"));
+        drop(fourth);
     }
 
     #[tokio::test]
@@ -1648,12 +1915,17 @@ mod tests {
             assert_eq!(error.kind, ide_core::error::ErrorKind::Unavailable);
         }
         assert!(c.authorize(&trust, TrustClass::Always).is_ok());
-        trust.decide_remote(&c.location(), true).unwrap();
+        trust.decide_remote(&c.target_key(), &c.root, true, false).unwrap();
         assert!(c.authorize(&trust, TrustClass::Trusted).is_ok());
         let other = connected(RemoteTarget::Ssh { config: "box".into() }, "/srv/other");
         assert!(other.authorize(&trust, TrustClass::Trusted).is_err());
-        trust.decide_remote(&c.location(), false).unwrap();
+        trust.decide_remote(&c.target_key(), &c.root, false, false).unwrap();
         assert!(c.authorize(&trust, TrustClass::Trusted).is_err());
+        // Earlier versions keyed decisions by the `(target, root)` tuple's JSON.
+        assert_eq!(
+            ide_host::trust::remote_key(&c.target_key(), &c.root),
+            serde_json::to_string(&(&c.target, &c.root)).unwrap()
+        );
     }
 
     #[tokio::test]
@@ -1697,8 +1969,12 @@ mod tests {
 
 ide_command::desktop_domain!(
     remote_bootstrap_list,
+    remote_cancel_connect,
     remote_connect,
     remote_current,
+    remote_devcontainer_check_requirements,
+    remote_devcontainer_resources,
+    remote_devcontainer_set_limits,
     remote_disconnect,
     remote_download_local,
     remote_forward_port,
@@ -1707,6 +1983,7 @@ ide_command::desktop_domain!(
     remote_invoke,
     remote_stop_backend,
     remote_stop_forwarding,
+    remote_trust_remove_location,
     remote_trust_set,
     remote_trust_status,
 );

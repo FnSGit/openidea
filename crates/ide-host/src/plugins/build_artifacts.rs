@@ -1,4 +1,4 @@
-//! `build.artifacts` and `build.artifact-entries`: the binary jars a project
+//! `build.dependency-artifacts` and `build.artifact-entries`: the binary jars a project
 //! resolved and the entries under them.
 //!
 //! The jars are the ones the IDE already resolved: the dependencies of the

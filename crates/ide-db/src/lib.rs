@@ -4,6 +4,7 @@
 
 pub mod catalog;
 mod clickhouse;
+mod console_session;
 mod external_tunnel;
 pub use external_tunnel::stop_external_tunnels_on_exit;
 mod jdbc;
@@ -154,6 +155,15 @@ pub struct TableInfo {
     #[serde(default)]
     #[specta(optional)]
     pub comment: Option<String>,
+}
+
+/// Non-secret identity of an already-connected data source target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedSourceInfo {
+    pub source_id: String,
+    pub name: String,
+    pub driver: DbDriver,
+    pub database: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -394,11 +404,21 @@ pub struct ConsoleId<'a> {
     pub window: &'a str,
     pub path: &'a str,
     expected_manual: Option<bool>,
+    /// Keeps its connection from the first statement on, not from the first that needs one.
+    script: bool,
 }
 
 impl<'a> ConsoleId<'a> {
     pub const fn new(window: &'a str, path: &'a str) -> Self {
-        Self { window, path, expected_manual: None }
+        Self { window, path, expected_manual: None, script: false }
+    }
+
+    /// A run of statements outside any console, `run` naming it uniquely in `window`. It runs on one
+    /// connection, as each database's own client runs a script, and releasing it with
+    /// [`DbManager::release_target_console`] closes that connection instead of returning it to the
+    /// pool with the session state the script left.
+    pub const fn script(window: &'a str, run: &'a str) -> Self {
+        Self { window, path: run, expected_manual: None, script: true }
     }
 
     pub fn expecting_manual(mut self, manual: Option<bool>) -> Self {
@@ -1298,15 +1318,49 @@ impl DbManager {
         }
     }
 
+    /// Lists non-secret metadata for every currently connected source target on this project/window.
+    /// Never allocates a pool, connects a source, or reads credentials.
+    pub fn connected_sources(&self) -> Vec<ConnectedSourceInfo> {
+        let connected = self.connected();
+        if connected.is_empty() {
+            return Vec::new();
+        }
+        let sources: std::collections::HashMap<String, DataSource> =
+            self.sources().unwrap_or_default().into_iter().map(|s| (s.id.clone(), s)).collect();
+        let mut out: Vec<ConnectedSourceInfo> = connected
+            .into_iter()
+            .filter_map(|source_id| {
+                let (base_id, db_suffix) = split_target(&source_id);
+                let source = sources.get(base_id)?.resolved().ok()?;
+                let database =
+                    db_suffix.map(str::to_owned).or_else(|| (!source.database.is_empty()).then_some(source.database));
+                Some(ConnectedSourceInfo { source_id, name: source.name, driver: source.driver, database })
+            })
+            .collect();
+        out.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+        out
+    }
+
     /// Every schema (the Schemas tab picks the ones the tree shows); system schemas
     /// only with [`DbIntrospection::show_system`].
     pub async fn schemas(&self, id: &str) -> IdeResult<Vec<String>> {
         let system = self.source(id)?.introspection.show_system;
         let pool = self.pool(id).await?;
-        if let Pool::Snowflake(p) = &*pool {
+        Self::schemas_on(&pool, system).await
+    }
+
+    /// Read schemas using an existing connection only. Never opens a connection or prompts for credentials.
+    pub async fn connected_schemas(&self, id: &str) -> IdeResult<Vec<String>> {
+        let system = self.source(id)?.introspection.show_system;
+        let pool = self.connected_pool(id)?;
+        Self::schemas_on(&pool, system).await
+    }
+
+    async fn schemas_on(pool: &Pool, system: bool) -> IdeResult<Vec<String>> {
+        if let Pool::Snowflake(p) = pool {
             return snowflake::meta::schemas(p, system).await;
         }
-        let rows = match &*pool {
+        let rows = match pool {
             Pool::Jdbc(p) => p.metadata(&["schemas"]).await?,
             _ => pool.rows(sql::schemas(pool.driver(), system), MAX_META_ROWS).await?,
         };
@@ -1315,10 +1369,20 @@ impl DbManager {
 
     pub async fn tables(&self, id: &str, schema: &str) -> IdeResult<Vec<TableInfo>> {
         let pool = self.pool(id).await?;
-        if let Pool::Snowflake(p) = &*pool {
+        Self::tables_on(&pool, schema).await
+    }
+
+    /// Read tables using an existing connection only. Never opens a connection or prompts for credentials.
+    pub async fn connected_tables(&self, id: &str, schema: &str) -> IdeResult<Vec<TableInfo>> {
+        let pool = self.connected_pool(id)?;
+        Self::tables_on(&pool, schema).await
+    }
+
+    async fn tables_on(pool: &Pool, schema: &str) -> IdeResult<Vec<TableInfo>> {
+        if let Pool::Snowflake(p) = pool {
             return snowflake::meta::tables(p, schema).await;
         }
-        let rows = match &*pool {
+        let rows = match pool {
             Pool::Jdbc(p) => p.metadata(&["tables", schema]).await?,
             _ => pool.rows(&sql::tables(pool.driver(), schema), MAX_META_ROWS).await?,
         };
@@ -1334,6 +1398,25 @@ impl DbManager {
                 })
             })
             .collect())
+    }
+
+    /// Executes a SQL statement using an existing connection only (used by extension hosts).
+    /// Respects read-only connections and never opens a disconnected source or prompts for credentials.
+    pub async fn connected_execute(
+        &self,
+        id: &str,
+        statement: &str,
+        max_rows: usize,
+        cancel: &CancellationToken,
+    ) -> IdeResult<QueryResult> {
+        let pool = self.connected_pool(id)?;
+        if pool.transaction_read_only() {
+            conn::validate_pg_read_only(statement).map_err(IdeError::invalid)?;
+        }
+        if !conn::cursor_statement(statement) {
+            self.cursors.release_target(id);
+        }
+        pool.execute_from(statement, 0, max_rows, cancel).await
     }
 
     async fn duckdb_catalog_pool(&self, id: &str) -> IdeResult<Arc<Pool>> {
@@ -1353,6 +1436,25 @@ impl DbManager {
     ) -> IdeResult<TableDetails> {
         let pool = self.duckdb_catalog_pool(id).await?;
         Self::table_details_on(&pool, Some(catalog), schema, table).await
+    }
+
+    /// Read metadata using an existing connection only. A concurrent disconnect must not
+    /// cause a read-only extension request to reopen a source or prompt for credentials.
+    pub async fn connected_table_details(
+        &self,
+        id: &str,
+        catalog: Option<&str>,
+        schema: &str,
+        table: &str,
+    ) -> IdeResult<TableDetails> {
+        if catalog.is_some() {
+            let source = self.source(id)?;
+            if id != source.id || source.driver != DbDriver::Jdbc || source.vendor != "duckdb" {
+                return Err(IdeError::invalid("Catalog browsing requires a DuckDB data source"));
+            }
+        }
+        let pool = self.connected_pool(id)?;
+        Self::table_details_on(&pool, catalog, schema, table).await
     }
 
     pub async fn table_details(&self, id: &str, schema: &str, table: &str) -> IdeResult<TableDetails> {
@@ -1633,11 +1735,19 @@ impl DbManager {
         let pool = self.pool(id).await?;
         let driver = pool.driver();
         let missing = || IdeError::not_found(format!("{schema}.{name}"));
+        if let Pool::Jdbc(jdbc) = &*pool {
+            return jdbc
+                .metadata(&["tableDdl", schema, name])
+                .await?
+                .into_iter()
+                .find_map(|row| row.into_iter().next().flatten())
+                .ok_or_else(missing);
+        }
         let cells = |rows: Vec<Vec<Option<String>>>, i: usize| -> Vec<String> {
             rows.into_iter().filter_map(|r| r.into_iter().nth(i).flatten()).collect()
         };
         match driver {
-            DbDriver::Jdbc => Err(IdeError::invalid("Custom JDBC sources do not provide vendor-specific DDL")),
+            DbDriver::Jdbc => unreachable!("JDBC uses driver metadata"),
             DbDriver::Sqlite => {
                 let stmts = cells(pool.rows(&sql::sqlite_ddl(schema, name), MAX_META_ROWS).await?, 0);
                 if stmts.is_empty() {
@@ -1882,6 +1992,27 @@ impl DbManager {
         self.execute_from(id, statement, 0, max_rows, cancel, None).await
     }
 
+    /// Runs `statement` in a driver-enforced read-only session (see [`Pool::execute_read_only`]).
+    /// Exactly one statement is required: SQL that splits into several is refused at the
+    /// connection layer, so a direct caller cannot smuggle in a second one. Not recorded in the
+    /// query history: it runs outside the console, only after the caller confirmed the exact
+    /// statement. `id` is one data source id; callers that expose this to agents must also require
+    /// one unqualified id and a source that is not plugin-owned.
+    pub async fn execute_read_only_query(
+        &self,
+        id: &str,
+        statement: &str,
+        max_rows: usize,
+        cancel: &CancellationToken,
+    ) -> IdeResult<QueryResult> {
+        // Refuse a driver without a read-only session before opening (and connecting) its pool.
+        let source = self.source(id)?;
+        if !matches!(source.driver, DbDriver::Sqlite | DbDriver::Postgres | DbDriver::Mysql | DbDriver::Oracle) {
+            return Err(conn::read_only_unsupported(source.driver));
+        }
+        self.pool(id).await?.execute_read_only(statement, max_rows, cancel).await
+    }
+
     /// Refuses transaction control anywhere in a guarded console script before running its first statement.
     pub async fn validate_script(&self, id: &str, statements: &[split::SqlStatement]) -> IdeResult<()> {
         self.validate_console_script(id, statements, None).await
@@ -2076,6 +2207,8 @@ impl DbManager {
             let _ = self.run(id, &plan::oracle_plan_cleanup(&plan_id), 0, 0, cancel, None, None).await;
             return nodes;
         }
+        // SHOWPLAN is a setting of the connection that would stay on in the console's session.
+        let console = console.filter(|_| driver != DbDriver::SqlServer);
         let result = self
             .run(id, &plan::explain_statement(driver, statement), 0, MAX_META_ROWS, cancel, schema, console)
             .await?;
@@ -2123,7 +2256,9 @@ impl DbManager {
         {
             return p.execute_in_console(statement, skip, max_rows, cancel, console).await;
         }
-        let console = console.filter(|_| matches!(&*pool, Pool::Postgres(_)));
+        let editor = console.filter(|_| !matches!(&*pool, Pool::Snowflake(_)) && !pool.transaction_read_only());
+        // A script has no console transaction: it runs in the data source's manual transaction, if any.
+        let console = console.filter(|c| !c.script && matches!(&*pool, Pool::Postgres(_)));
         let session = match console {
             Some(console) => connection.console_transactions.session(console),
             None => self.sessions.lock().get(id).cloned(),
@@ -2136,6 +2271,15 @@ impl DbManager {
         if !cursor || (protected && skip == 0 && paging) {
             // A cursor's open statement could keep this one waiting (a lock), and would show data from before it.
             self.cursors.release_target(id);
+        }
+        if session.is_none()
+            && let Some(editor) = editor
+            && let Some(result) = connection
+                .console_transactions
+                .execute_auto(editor, &pool, statement, skip, max_rows, cancel, schema)
+                .await?
+        {
+            return Ok(result);
         }
         if paging && session.is_none() && (skip > 0 || protected) && pool.keeps_cursors() && cursor {
             let key = conn::CursorKey::new(id, statement, schema).with_console(console);
@@ -2169,6 +2313,7 @@ impl DbManager {
                 conn.discard().await;
                 return Err(IdeError::cancelled());
             }
+            conn.release_after(statement, pool.driver()).await;
             return r;
         };
         if pool.driver() == DbDriver::Clickhouse {
@@ -2188,6 +2333,12 @@ impl DbManager {
         if manual {
             if self.source(id)?.driver == DbDriver::Clickhouse {
                 return Err(IdeError::invalid("ClickHouse manual transactions are unsupported"));
+            }
+            if self.source(id)?.driver != DbDriver::Postgres
+                && let Some(connection) = self.opened_connection(id)
+            {
+                // Their statements now run in the transaction of the whole data source.
+                connection.console_transactions.release_all_auto().await;
             }
             self.sessions.lock().entry(id.to_owned()).or_default();
         } else {
@@ -2218,7 +2369,9 @@ impl DbManager {
             return Err(IdeError::invalid("Scoped manual transactions require a PostgreSQL data source"));
         }
         if manual {
-            self.connection(id).await?.console_transactions.enable(console)
+            let connection = self.connection(id).await?;
+            connection.console_transactions.release_auto(console).await;
+            connection.console_transactions.enable(console)
         } else {
             if let Some(connection) = self.opened_connection(id) {
                 connection.console_transactions.release(console).await?;
@@ -2329,15 +2482,46 @@ impl DbManager {
         }
         let pool = self.pool(id).await?;
         let driver = pool.driver();
+        let binary = binary_columns(&pool, driver, schema, table, edits).await?;
         let statements = edits
             .iter()
             .map(|e| {
-                let sql = sql::edit_statement(driver, schema, table, e).map_err(IdeError::invalid)?;
+                let sql = sql::edit_statement(driver, schema, table, e, &binary).map_err(IdeError::invalid)?;
                 Ok((sql, !matches!(e, DbRowEdit::Insert { .. })))
             })
             .collect::<IdeResult<Vec<_>>>()?;
         pool.transaction(&statements).await
     }
+}
+
+/// The columns of `table` whose bytes the grid shows as `0x…` hex, looked up only when an edit
+/// carries such a value.
+async fn binary_columns(
+    pool: &Pool,
+    driver: DbDriver,
+    schema: &str,
+    table: &str,
+    edits: &[DbRowEdit],
+) -> IdeResult<Vec<String>> {
+    let hex =
+        |c: &CellValue| c.value.as_deref().is_some_and(|v| v.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("0x")));
+    let carries_hex = edits.iter().any(|edit| match edit {
+        DbRowEdit::Update { key, values } => key.iter().chain(values).any(hex),
+        DbRowEdit::Insert { values: cells } | DbRowEdit::Delete { key: cells } => cells.iter().any(hex),
+    });
+    // The dialects `sql::binary_column` knows binary types of.
+    if !carries_hex || !matches!(driver, DbDriver::Sqlite | DbDriver::Mysql | DbDriver::SqlServer) {
+        return Ok(Vec::new());
+    }
+    let rows = pool.rows(&sql::columns(driver, schema, table), MAX_META_ROWS).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| {
+            let mut it = r.into_iter();
+            let name = it.next().flatten()?;
+            it.next().flatten().is_some_and(|t| sql::binary_column(driver, &t)).then_some(name)
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -2424,9 +2608,16 @@ mod tests {
             DataSource { url_only: true, ..source.clone() },
             DataSource { plugin_owner: Some("sample".into()), ..source.clone() },
             DataSource { driver: DbDriver::Jdbc, ..source.clone() },
+            DataSource { driver: DbDriver::Sqlite, ..source.clone() },
+            DataSource { driver: DbDriver::Snowflake, ..source.clone() },
             DataSource { ssh: Some(DbSsh { enabled: true, ..Default::default() }), ..source.clone() },
         ] {
             assert!(db.approve_external_tunnel(&bad).await.is_err());
+        }
+        // Every driver an SSH tunnel can carry can use a helper too (kubectl port-forward and the like).
+        for driver in [DbDriver::Postgres, DbDriver::Mysql, DbDriver::SqlServer, DbDriver::Clickhouse, DbDriver::Oracle]
+        {
+            assert!(db.external_config(&DataSource { driver, ..source.clone() }).is_ok(), "{driver:?}");
         }
     }
 

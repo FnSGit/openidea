@@ -8,6 +8,7 @@ import {
   defaultFolderOpen,
   favoritesInAny,
   isFavoriteBranch,
+  popupActionLabel,
   preferredMatch,
   prefixTreeRows,
   recentLocal,
@@ -25,6 +26,8 @@ export interface RepoEntry {
   /** Current branch; `null` when HEAD is detached. */
   head: string | null;
   headCommit: string | null;
+  /** `false` for another system's root (a Subversion working copy): it has no Git branches to share. */
+  git?: boolean;
 }
 
 /** Number of `--project-color-N` tokens repositories are coloured with. */
@@ -312,7 +315,9 @@ export function buildMultiRepoRows({
   };
 
   const groups: RepoRow[] = [];
-  if (sync && widgetShowsRepo(repos))
+  // Branches common to all repositories are Git's: a working copy's lines take no part.
+  const gitRepos = repos.filter((r) => r.git !== false);
+  if (sync && widgetShowsRepo(gitRepos))
     groups.push({
       type: "notice",
       key: "notice:diverged",
@@ -322,14 +327,14 @@ export function buildMultiRepoRows({
   let shown = new Set<string>();
   const currentRepo = repos.find((r) => r.root === current) ?? repos[0];
   if (sync) {
-    const loaded = repos.every((r) => branches[r.root]);
-    const lists = repos.map((r) => branches[r.root] ?? []);
+    const loaded = gitRepos.every((r) => branches[r.root]);
+    const lists = gitRepos.map((r) => branches[r.root] ?? []);
     const common = loaded
       ? commonBranches(
           lists,
           favoritesInAny(
             lists.flat(),
-            repos.map((r) => favorites(r.root)),
+            gitRepos.map((r) => favorites(r.root)),
           ),
         )
       : { local: [], remote: [] };
@@ -398,7 +403,7 @@ export function preferredRepoRow(rows: readonly RepoRow[], query: string): numbe
   return preferredMatch(rows, query, (r) => {
     switch (r.type) {
       case "action":
-        return { rank: 0, name: tx(r.action.label) };
+        return { rank: 0, name: popupActionLabel(r.action) };
       case "repo":
         return { rank: 1, name: r.repo.name };
       case "common":

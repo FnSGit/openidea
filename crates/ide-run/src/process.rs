@@ -83,16 +83,42 @@ struct LaunchEnv {
     vars: BTreeMap<String, String>,
 }
 
+/// A shell-free stop command (executable + argv) authorized by the host.
+#[derive(Clone)]
+pub struct DirectStop {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub display: String,
+    /// Re-verified right before executing the stop command (e.g. plugin `process:` grant & pin).
+    pub verify: Option<Arc<dyn Fn() -> Result<PathBuf, String> + Send + Sync>>,
+}
+
+impl std::fmt::Debug for DirectStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirectStop")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("display", &self.display)
+            .field("verify", &self.verify.is_some())
+            .finish()
+    }
+}
+
+enum StopKind {
+    Shell(String),
+    Direct(DirectStop),
+}
+
 /// A configuration's stop command and where it runs.
 struct StopCommand {
-    line: String,
+    kind: StopKind,
     cwd: PathBuf,
     env: LaunchEnv,
 }
 
 struct Entry {
     project_root: PathBuf,
-    test_reports: Option<ReportSnapshot>,
+    test_reports: Option<Arc<ReportSnapshot>>,
     id: RunId,
     config: RunConfig,
     config_id: String,
@@ -143,15 +169,20 @@ pub struct StartOptions {
     pub ruby_reporter: Option<PathBuf>,
     /// The Plots tool window's matplotlib backend (see [`crate::plots`]); Python runs use it.
     pub plots: Option<crate::plots::Plots>,
-    /// Capture the existing JUnit XML before this build-tool test run starts.
-    pub capture_junit_reports: bool,
+    /// JUnit XML snapshot captured before this test run starts.
+    pub junit_report_snapshot: Option<Arc<ReportSnapshot>>,
     /// The conda environment of a Python run's interpreter, activated for the run.
     pub conda_prefix: Option<PathBuf>,
+    /// Shell-free stop command (argv) authorized by the host (used for plugin-owned configs).
+    pub direct_stop: Option<DirectStop>,
+    /// Set by `ide-host` after authorizing a plugin-owned run configuration.
+    pub plugin_authorized: bool,
 }
 
-#[derive(Clone, Default)]
+/// Owns the run process trees and kills any remaining processes on drop.
+#[derive(Default)]
 pub struct ProcessManager {
-    runs: Arc<Mutex<BTreeMap<RunId, Arc<Entry>>>>,
+    runs: Mutex<BTreeMap<RunId, Arc<Entry>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,11 +245,17 @@ pub(crate) fn invocation(config: &RunConfig, cwd: &Path) -> Invocation {
         return shell_invocation(command, windows, std::env::var("COMSPEC").ok());
     }
     let program = resolve_program(command, cwd, config, windows);
-    let mut display = quote(command);
-    for a in &config.args {
-        display.push(' ');
-        display.push_str(&quote(a));
+    if config.extras.display.is_some() {
+        tracing::debug!(command = %command, args = ?config.args, "the console shows a shorter command line");
     }
+    let display = config.extras.display.clone().unwrap_or_else(|| {
+        let mut display = quote(command);
+        for a in &config.args {
+            display.push(' ');
+            display.push_str(&quote(a));
+        }
+        display
+    });
     Invocation { program, args: config.args.clone(), raw_args: false, shell: false, display }
 }
 
@@ -234,7 +271,8 @@ fn shorten_java(inv: &mut Invocation, config: &RunConfig, cwd: &Path) -> IdeResu
     } else {
         inv.program.clone()
     };
-    let dir = crate::java_cmdline::default_temp_dir();
+    let dir = crate::java_cmdline::default_temp_dir()
+        .map_err(|e| IdeError::internal(format!("cannot shorten the command line: {e}")))?;
     let shortened = crate::java_cmdline::shorten(&java, &inv.args, cwd, cfg!(windows), &dir)
         .map_err(|e| IdeError::internal(format!("cannot shorten the command line: {e}")))?;
     let Some(s) = shortened else { return Ok(TempFile(None)) };
@@ -270,11 +308,9 @@ fn match_console_encoding(
     env.vars.extend(fix.env);
     let mut prepend = fix.java_args;
     if fix.gradle_init_script {
-        match crate::gradle_jvm::write_script(
-            &crate::gradle_jvm::default_dir(),
-            "file-encoding",
-            output_encoding::GRADLE_FILE_ENCODING_SCRIPT,
-        ) {
+        match crate::gradle_jvm::default_dir().and_then(|dir| {
+            crate::gradle_jvm::write_script(&dir, "file-encoding", output_encoding::GRADLE_FILE_ENCODING_SCRIPT)
+        }) {
             Ok(script) => prepend.extend(["--init-script".to_owned(), script.to_string_lossy().into_owned()]),
             Err(e) => tracing::warn!("cannot write the Gradle file.encoding init script: {e}"),
         }
@@ -411,10 +447,29 @@ impl ProcessManager {
         if config.command.trim().is_empty() {
             return Err(IdeError::invalid("run configuration has no command"));
         }
-        let approved = match crate::external::approved(config) {
-            Some(Ok(c)) => Some(c),
-            Some(Err(e)) => return Err(IdeError::new(ide_core::error::ErrorKind::PermissionDenied, e)),
-            None => None,
+        let approved = if crate::external::is_plugin_owned(config) {
+            if options.plugin_authorized {
+                None
+            } else if config.detected && config.id.starts_with(crate::external::EXTERNAL_PREFIX) {
+                if config.extras.stop_command.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                    return Err(IdeError::new(
+                        ide_core::error::ErrorKind::PermissionDenied,
+                        "plugin stop commands must be authorized by the plugin host",
+                    ));
+                }
+                match crate::external::approved(config) {
+                    Some(Ok(c)) => Some(c),
+                    Some(Err(e)) => return Err(IdeError::new(ide_core::error::ErrorKind::PermissionDenied, e)),
+                    None => None,
+                }
+            } else {
+                return Err(IdeError::new(
+                    ide_core::error::ErrorKind::PermissionDenied,
+                    "plugin run configurations must be authorized by the plugin host",
+                ));
+            }
+        } else {
+            None
         };
         let config = approved.as_ref().unwrap_or(config);
         let plan = crate::go::plan(root, config)?;
@@ -429,6 +484,9 @@ impl ProcessManager {
         }
         crate::detect::cmake::prepare(config, &cwd)?;
         let mut inv = invocation(config, &cwd);
+        if (options.plugin_authorized || approved.is_some()) && inv.shell {
+            return Err(IdeError::invalid("plugin run configurations must launch an executable directly"));
+        }
         let extras = &config.extras;
         if extras.emulate_terminal && extras.stdin_file.is_some() {
             return Err(IdeError::invalid("input cannot be redirected from a file when emulating a terminal"));
@@ -453,11 +511,15 @@ impl ProcessManager {
             Some(file) => tee_output(&resolve_cwd(root, Some(Path::new(file))), on_output)?,
             None => on_output,
         };
-        let stop = extras.stop_command.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(|line| StopCommand {
-            line: line.to_owned(),
-            cwd: cwd.clone(),
-            env: env.clone(),
-        });
+        let stop = if let Some(direct) = options.direct_stop.clone() {
+            Some(StopCommand { kind: StopKind::Direct(direct), cwd: cwd.clone(), env: env.clone() })
+        } else {
+            extras.stop_command.as_deref().map(str::trim).filter(|l| !l.is_empty()).map(|line| StopCommand {
+                kind: StopKind::Shell(line.to_owned()),
+                cwd: cwd.clone(),
+                env: env.clone(),
+            })
+        };
         // A terminal re-encodes output itself; pipes carry the process's bytes as they are.
         let notice =
             if extras.emulate_terminal { None } else { match_console_encoding(&mut inv, &mut env, config, options) };
@@ -503,7 +565,7 @@ impl ProcessManager {
             cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | ide_core::process::CREATE_NO_WINDOW);
         }
 
-        let test_reports = options.capture_junit_reports.then(|| ReportSnapshot::capture(&cwd));
+        let test_reports = options.junit_report_snapshot.clone();
         let mut child = cmd.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => IdeError::unavailable(format!("command not found: {}", config.command)),
             _ => IdeError::from(e),
@@ -663,7 +725,7 @@ impl ProcessManager {
         let wait_readable = ide_core::input::readable(
             pair.master.as_raw_fd().ok_or_else(|| std::io::Error::other("PTY has no file descriptor"))?,
         )?;
-        let test_reports = options.capture_junit_reports.then(|| ReportSnapshot::capture(cwd));
+        let test_reports = options.junit_report_snapshot.clone();
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| {
             let text = e.to_string();
             if text.contains("No such file") || text.contains("not found") {
@@ -770,7 +832,7 @@ impl ProcessManager {
         self.runs.lock().get(&id).cloned().ok_or_else(|| IdeError::not_found(format!("no such run: {id}")))
     }
 
-    /// Reads reports in the completed run's working directory for the same project.
+    /// Reads reports in the completed run's report folders for the same project.
     pub fn test_reports(&self, id: RunId, root: &Path, since: SystemTime) -> Vec<TestCaseReport> {
         let Ok(entry) = self.entry(id) else { return Vec::new() };
         if entry.project_root != root || !entry.exited.load(Ordering::Acquire) {
@@ -1177,11 +1239,34 @@ fn apply_env(cmd: &mut Command, env: &LaunchEnv) {
     cmd.envs(&env.vars);
 }
 
-/// Runs `stop.line` through the platform shell and waits for it (bounded), echoing it
-/// and any error output to the console.
+/// Runs `stop` and waits for it (bounded), echoing it and any error output to the console.
 fn run_stop_command(stop: &StopCommand, entry: &Entry) {
-    entry.emit_output(OutputChunk::System { text: format!("{}\n", stop.line) });
-    let inv = shell_invocation(&stop.line, cfg!(windows), std::env::var("COMSPEC").ok());
+    let (inv, display) = match &stop.kind {
+        StopKind::Shell(line) => (shell_invocation(line, cfg!(windows), std::env::var("COMSPEC").ok()), line.clone()),
+        StopKind::Direct(direct) => {
+            let program = match &direct.verify {
+                Some(verify) => match verify() {
+                    Ok(pinned) => pinned,
+                    Err(reason) => {
+                        entry.emit_output(OutputChunk::Stderr { text: format!("Stop command refused: {reason}\n") });
+                        return;
+                    }
+                },
+                None => direct.program.clone(),
+            };
+            (
+                Invocation {
+                    program,
+                    args: direct.args.clone(),
+                    raw_args: false,
+                    shell: false,
+                    display: direct.display.clone(),
+                },
+                direct.display.clone(),
+            )
+        }
+    };
+    entry.emit_output(OutputChunk::System { text: format!("{display}\n") });
     let mut cmd = Command::new(&inv.program);
     ide_core::process::prepare(&mut cmd);
     ide_core::process::own_group(&mut cmd);

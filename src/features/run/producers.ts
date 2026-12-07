@@ -14,7 +14,7 @@ import { ipcPath, isSameOrInside } from "@/platform/paths";
 import { isTestPath } from "@/platform/languageSettings";
 import { currentRoots } from "@/platform/projectRoots";
 import { applicationConfig, jvmModuleDir } from "./application";
-import { inGradleModule } from "./gradleModuleTests";
+import { gradleTestFolder, inGradleModule } from "./gradleModuleTests";
 import { formatArgs } from "./configs";
 import { goGenerateConfig } from "./goGenerate";
 import { goTestParts } from "./goArguments";
@@ -38,6 +38,7 @@ import { isWindows } from "./jvmTypes";
 import { inheritedRunTargets } from "./inheritedMain";
 import { withMavenTests } from "./mavenTests";
 import { escapeRegExp } from "./testing/rerun";
+import { CPP_FRAMEWORKS, cppTestDeclarations, cppTestFilter, type CppFramework } from "./testing/cpp";
 import {
   detectRunTargets,
   goFuzzConfig,
@@ -63,12 +64,16 @@ export interface ToolEnv {
   tool(name: string): LocatedTool | null | undefined;
   /** Where single source files are compiled to. */
   compileDir: string;
+  /** macOS SDK for `clang -isysroot`, so newer compilers don't pick an uninstalled SDK by target version. */
+  macosSysroot?: string | null;
   /** Windows: compile-and-run lines are for `cmd /c` (quoting, `.exe`, `mkdir`). */
   windows?: boolean;
   /** The project interpreter from settings (Python). */
   python?: string | null;
   /** The PHP interpreter chosen in settings (else the `php` on `PATH`). */
   php?: string | null;
+  /** The project JDK's `java` launcher (Java single files run and compile on it). */
+  java?: string | null;
   /** Run JavaScript / TypeScript with Deno / Bun: the project has `deno.json(c)` / `bun.lock(b)`, or `preferred`. */
   deno?: boolean;
   bun?: boolean;
@@ -408,6 +413,25 @@ function pick(env: ToolEnv, names: readonly string[]): { name: string; command: 
   return null;
 }
 
+/**
+ * The `java` launcher a Project JDK setting (`languages.java.jdk`) names: the setting is a JDK
+ * home, its `bin`, or the launcher itself. Relative values are relative to the project root.
+ * Null when no JDK is set.
+ */
+export function projectJavaLauncher(
+  jdk: string | null | undefined,
+  root: string | null,
+  windows: boolean,
+): string | null {
+  const value = jdk?.trim();
+  if (!value) return null;
+  const path = value.replace(/\\/g, "/").replace(/\/+$/, "");
+  const relative = !/^([A-Za-z]:\/|\/|\/\/)/.test(path);
+  const base = relative && root ? `${root.replace(/\\/g, "/").replace(/\/+$/, "")}/${path}` : path;
+  if (/\/java(\.exe)?$/i.test(base)) return base;
+  return `${/\/bin$/i.test(base) ? base : `${base}/bin`}/java${windows ? ".exe" : ""}`;
+}
+
 /** `major.minor` of a version string, or null. */
 function semver(v: string | null | undefined): [number, number] | null {
   const m = /^(\d+)\.(\d+)/.exec(v ?? "");
@@ -623,7 +647,14 @@ function compiled(
       : lang === "kotlin"
         ? // The jar's manifest names the file's main class (`HiKt`, `pkg.HiKt`).
           ["-include-runtime", "-d", out, s.arg]
-        : ["-g", ...(lang === "cpp" ? ["-std=c++17"] : []), "-o", out, s.arg];
+        : [
+            "-g",
+            ...(lang === "cpp" ? ["-std=c++17"] : []),
+            ...(env.macosSysroot ? ["-isysroot", env.macosSysroot] : []),
+            "-o",
+            out,
+            s.arg,
+          ];
   const build = `${mkdirLine(dir, win)} && ${shellLine([compiler.command, ...flags], win)}`;
   const runArgs = test?.filter ?? [];
   const run = lang === "kotlin" ? [java!.command, "-jar", out] : [out, ...runArgs];
@@ -729,7 +760,9 @@ const hasZigTests = (content?: string) => content !== undefined && /^\s*test\s+(
  */
 function javaFile(input: ContextInput, env: ToolEnv, s: FileSite, mainClass?: string): Produced {
   const tools = toolsFor("java");
-  const java = pick(env, tools);
+  // The project JDK (Settings › Java) runs the file, as it does for the project's own
+  // launch configurations; the `java` found on the PATH is only the fallback.
+  const java = env.java ? { name: "java", command: env.java } : pick(env, tools);
   if (!java) return { name: s.file, scope: "file", missing: missing("java", s.file, tools) };
   const source: Produced = {
     name: s.file,
@@ -737,11 +770,11 @@ function javaFile(input: ContextInput, env: ToolEnv, s: FileSite, mainClass?: st
     config: fileConfig(s, "java-file", java.command, [s.arg], "java-debug"),
   };
   if (input.content === undefined) return source;
-  const first = firstTopLevelType(input.content);
-  const mains = scanJvmTargets(input.content, s.idPath, false)
-    .filter((t) => t.kind === "main")
-    .map((t) => t.className);
+  const targets = scanJvmTargets(input.content, s.idPath, false).filter((t) => t.kind === "main");
+  const mains = targets.map((t) => t.className);
   const stem = stemOf(s.file);
+  // A compact source file's implicit class is the one the source launcher runs.
+  const first = targets.some((t) => t.compact) ? stem : firstTopLevelType(input.content);
   const fileMain =
     mains.find((c) => c === first) ?? mains.find((c) => c.slice(c.lastIndexOf(".") + 1) === stem) ?? mains[0];
   const launch = mainClass ?? fileMain;
@@ -866,7 +899,7 @@ export function produceFile(input: ContextInput, env: ToolEnv): Produced | null 
           scope: "file",
           missing: {
             title: "No CMake executable target for this file",
-            body: "Run CMake Configure from the Run selector, then choose the executable target. Files in a CMake project are built with their target.",
+            body: "Use Reload CMake Project, then choose the executable target. CMake builds files as part of their targets.",
           },
         };
     }
@@ -1183,7 +1216,14 @@ export function fileTargets(
   input = scopedInput(input);
   const s = { inProject: isProjectPath(input), rel: relTo(input.path, input.root) };
   const rust = /\.rs$/.test(input.path);
-  if (/\.(c|cpp|cc|cxx)$/.test(input.path)) return standaloneTargets(content, input.path);
+  if (/\.(c|cpp|cc|cxx)$/.test(input.path)) {
+    // Tests of a CMake test executable built from this file (GoogleTest, Catch2, doctest).
+    const tests = s.inProject && cppTestExecutable(input) ? cppTestDeclarations(content) : [];
+    return [
+      ...standaloneTargets(content, input.path),
+      ...tests.map((t): RunTarget => ({ line: t.line, kind: "test", name: t.path.join("."), path: t.path })),
+    ];
+  }
   if (/\.zig$/.test(input.path)) return zigTargets(content);
   if (/\.swift$/.test(input.path)) return s.inProject && swiftPackageDir(s.rel) !== null ? swiftTargets(content) : [];
   const cargo =
@@ -1238,6 +1278,7 @@ function elementProduction(input: ContextInput, env: ToolEnv, target: RunTarget)
     return compiled(input, env, s, "rust", { name, filter });
   }
   if (!s.inProject) return null;
+  if (/\.(c|cpp|cc|cxx)$/.test(input.path)) return cppTestProduction(input, rel, target);
   const found = targetConfig(target, rel, [...input.configs], input.content);
   const config = found && goTestNamed(found, input, target.name);
   return config ? { name: config.name, scope: "element", config } : null;
@@ -1305,6 +1346,37 @@ export function produceContextChoices(input: ContextInput, env: ToolEnv): Produc
   return out.length > 1 ? out : [produced];
 }
 
+/** The CMake test executable (GoogleTest, Catch2, doctest) built from the file of `input`. */
+function cppTestExecutable(input: Pick<ContextInput, "path" | "root" | "configs" | "contentRoots">): RunConfig | null {
+  if (!isProjectPath(input)) return null;
+  const rel = relTo(input.path, input.root);
+  return (
+    input.configs.find(
+      (c) =>
+        c.testRunner &&
+        c.testRunner !== "ctest" &&
+        CPP_FRAMEWORKS.has(c.testRunner) &&
+        c.params?.cmakeSources?.split("\n").some((p) => p === rel || p === input.path),
+    ) ?? null
+  );
+}
+
+/** One test (gutter, ⌃⇧R) of a C / C++ test executable: the executable with its framework's filter. */
+function cppTestProduction(input: ContextInput, rel: string, target: RunTarget): Produced | null {
+  const exe = cppTestExecutable(input);
+  const test = exe && cppTestDeclarations(input.content ?? "").find((t) => t.line === target.line);
+  if (!exe || !test) return null;
+  const config: RunConfig = {
+    ...exe,
+    id: `context:target:${exe.id}:${rel}:${test.path.join("/")}`,
+    name: target.name,
+    args: [...exe.args, ...cppTestFilter(exe.testRunner as CppFramework, test)],
+    env: { ...exe.env },
+    detected: true,
+  };
+  return { name: config.name, scope: "element", config };
+}
+
 function cmakeTargets(input: ContextInput): RunConfig[] {
   if (!isProjectPath(input)) return [];
   const lang = scriptLanguage(input.path, input.content);
@@ -1356,6 +1428,8 @@ export function produceDirectory(input: ContextInput): Produced | null {
   const name = baseName(rel);
   const jvmRoot = /^(?:(.*)\/)?src\/test(?:\/(java|kotlin|scala|groovy))?$/.exec(rel);
   const jvmPackage = /^(?:(.*)\/)?src\/test\/(?:java|kotlin|scala|groovy)\/(.+)$/.exec(rel);
+  // Other Gradle test source folders, as Gradle reported them (`src/integrationTest/java`).
+  const gradleTests = gradleTestFolder(rel);
   const marked = isTestPath(currentRoots(), rel);
   const tests = input.configs.filter((c) => c.isTest);
   const closest = (kinds: string[]) =>
@@ -1391,20 +1465,25 @@ export function produceDirectory(input: ContextInput): Produced | null {
     );
     return { ...p, name: config.name, config };
   };
-  if (!rel || (!TEST_DIR.test(rel) && !jvmRoot && !jvmPackage && !marked && !/(^|\/)src\/test(\/|$)/.test(rel))) {
+  if (
+    !rel ||
+    (!TEST_DIR.test(rel) && !jvmRoot && !jvmPackage && !gradleTests && !marked && !/(^|\/)src\/test(\/|$)/.test(rel))
+  ) {
     // Like GoLand, any folder of a Go module runs the packages under it, unless it belongs as closely to other tests.
     const owners = allClosest(tests, rel);
     return owners.every((c) => c.kind === "go") ? goTests(owners[0]) : null;
   }
 
-  if (jvmRoot || jvmPackage || /(^|\/)src\/test(\/|$)/.test(rel)) {
+  if (jvmRoot || jvmPackage || gradleTests || /(^|\/)src\/test(\/|$)/.test(rel)) {
     const base = closest(["gradle", "maven"]);
     if (base) {
       const module = jvmModuleDir(rel + "/x.java", input.configs);
       // Maven runs in the module directory.
-      const moduleBase = base.kind === "gradle" ? inGradleModule(base, module) : { ...base, cwd: module || base.cwd };
-      if (!jvmPackage) return make(moduleBase, "All Tests", [...moduleBase.args]);
-      const pkg = jvmPackage[2]!.replace(/\//g, ".");
+      const moduleBase =
+        base.kind === "gradle" ? inGradleModule(base, module, rel) : { ...base, cwd: module || base.cwd };
+      const packagePath = jvmPackage?.[2] ?? gradleTests?.packagePath;
+      if (!packagePath) return make(moduleBase, "All Tests", [...moduleBase.args]);
+      const pkg = packagePath.replace(/\//g, ".");
       return base.kind === "gradle"
         ? make(moduleBase, `Tests in '${pkg}'`, [...moduleBase.args, "--tests", `${pkg}.*`])
         : make(moduleBase, `Tests in '${pkg}'`, withMavenTests(base.args, `${pkg}.**.*`));

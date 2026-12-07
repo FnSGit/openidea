@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { EditorSelection } from "@codemirror/state";
 import { EditorController, openFilePaths, useEditorStatus, useTabErrors, useTabs } from "./controller";
 import { createMemoryBackend } from "./backend";
@@ -187,6 +187,7 @@ describe("EditorController", () => {
     expect(backend.files.get("/p/copy.txt")).toBe("dirty\n");
     expect(ctrl.manager.get("/p/source.txt")?.getMeta()).toMatchObject({ path: "/p/source.txt", dirty: true });
     expect(ctrl.manager.get("/p/copy.txt")).toBeUndefined();
+    await expect(ctrl.copyAs("/p/source.txt", "/p/copy.txt")).rejects.toMatchObject({ kind: "alreadyExists" });
   });
 
   it("goes back to the line a stand-in view shows (Markdown Preview only), not the hidden caret", async () => {
@@ -202,6 +203,36 @@ describe("EditorController", () => {
       const slot = ctrl.activeSlot!;
       expect(slot.model.path).toBe("/p/a.md");
       expect(slot.caret().line).toBe(20);
+    } finally {
+      setShownLine("/p/a.md", null);
+    }
+  });
+
+  it("preserves explicitly clicked Markdown preview lines over subsequent passive shownLine scroll updates", async () => {
+    const text = Array.from({ length: 80 }, (_, i) => `line ${i}`).join("\n");
+    ctrl = new EditorController(createMemoryBackend({ "/p/a.md": text }));
+    ctrl.start();
+    await ctrl.openFile("/p/a.md", { focus: false });
+    const slot = ctrl.activeSlot!;
+    const host = document.createElement("div");
+    const view = slot.mount(host);
+    try {
+      setShownLine("/p/a.md", 15);
+      view.dispatch({
+        selection: EditorSelection.cursor(view.state.doc.line(21).from),
+        userEvent: "select.pointer",
+      });
+      setShownLine("/p/a.md", 50);
+      view.dispatch({
+        selection: EditorSelection.cursor(view.state.doc.line(56).from),
+        userEvent: "select.pointer",
+      });
+      // Passive scroll after clicking must not overwrite the clicked entry on Back/Forward.
+      setShownLine("/p/a.md", 50);
+      await ctrl.back();
+      expect(slot.caret().line).toBe(20);
+      await ctrl.forward();
+      expect(slot.caret().line).toBe(55);
     } finally {
       setShownLine("/p/a.md", null);
     }
@@ -496,6 +527,40 @@ describe("EditorController", () => {
     expect(labels()).toContain("Close All Read-Only Tabs");
     await ctrl.closeReadOnly(pane().id);
     expect(pane().tabs.map((t) => t.input.path)).toEqual(["/p/a.ts", "/p/c.ts"]);
+  });
+
+  it("reopens the last closed tab from the tab menu, disabled when there is none to reopen", async () => {
+    ctrl = new EditorController(createMemoryBackend({ "/p/a.ts": "", "/p/b.ts": "" }));
+    ctrl.start();
+    await ctrl.openFile("/p/a.ts", { focus: false });
+    await ctrl.openFile("/p/b.ts", { focus: false });
+    const dispose = registerActions([
+      { id: "editor.reopenClosedTab", title: "Reopen Closed Tab", run: () => ctrl!.reopenClosed() },
+    ]);
+    onTestFinished(dispose);
+    const pane = () => useTabs.getState().panes[useTabs.getState().activePane]!;
+    const items = () => resolveMenuItems(ctrl!.tabMenu(pane().id, pane().tabs[0]!));
+    const reopen = () => items().find((i) => i.label === "Reopen Closed Tab");
+    expect(reopen()?.disabled).toBe(true);
+    // IDEA's EditorTabPopupMenu: after Configure Editor Tabs…, in its own group.
+    const raw = ctrl.tabMenu(pane().id, pane().tabs[0]!);
+    const at = raw.findIndex((i) => "label" in i && i.label === "Configure Editor Tabs…");
+    expect(raw.slice(at + 1, at + 4).map((i) => ("action" in i ? i.action : i.kind))).toEqual([
+      "separator",
+      "editor.reopenClosedTab",
+      "separator",
+    ]);
+
+    await ctrl.closeTab(pane().id, pane().tabs[1]!.id);
+    expect(reopen()?.disabled).toBe(false);
+    reopen()!.run!();
+    await vi.waitFor(() => expect(pane().tabs.map((t) => t.input.path)).toEqual(["/p/a.ts", "/p/b.ts"]));
+    expect(reopen()?.disabled).toBe(true);
+
+    // The closed file was opened again by other means: nothing left to reopen.
+    await ctrl.closeTab(pane().id, pane().tabs[1]!.id);
+    await ctrl.openFile("/p/b.ts", { focus: false });
+    expect(reopen()?.disabled).toBe(true);
   });
 
   it("offers the project view's File Color submenu through actions", async () => {

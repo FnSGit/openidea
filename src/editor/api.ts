@@ -30,11 +30,12 @@ import {
   type Text,
   type Transaction,
 } from "@codemirror/state";
-import { GutterMarker, ViewPlugin, type EditorView, type ViewUpdate } from "@codemirror/view";
+import { EditorView, GutterMarker, ViewPlugin, type ViewUpdate } from "@codemirror/view";
 import type { LanguageDescription } from "@codemirror/language";
 import type { HunkKind } from "@/bindings";
 import type { CodeAction, LineEnding } from "@/platform/ipc";
 import { create } from "zustand";
+import { setContext } from "@/platform/context";
 import { maybeEditorService, type EditorInput, type MenuGroupContext } from "@/workbench/contributions";
 import { isSameOrInside } from "@/platform/paths";
 import { useProject } from "@/platform/project";
@@ -42,6 +43,7 @@ import { rootOfPath } from "@/platform/projectRoots";
 import { isVirtualUri } from "@/platform/virtualDocs";
 import { cornerInset } from "@/editor/core/cm/cornerInset";
 export { iconAreaSource, mapLineStart, type IconAreaSource } from "@/editor/core/cm/iconArea";
+export { lineNumberOption, setLineNumberOptions, type LineNumberOptions } from "@/editor/core/cm/lineNumberOptions";
 export {
   invalidateNavigationProviders,
   navigationEpoch,
@@ -70,6 +72,8 @@ export interface EditorDocContext {
   /** `@codemirror/language-data` name, e.g. `Rust`, if any. */
   uiMode: string | null;
   readOnly: boolean;
+  /** The document exceeded the backend's code insight limit when opened. */
+  large?: boolean;
   /**
    * A read-only virtual document (library class contents from a language
    * server); `path` is then its URI, not a file: skip file-based features
@@ -275,6 +279,34 @@ let focusedCell: EditorView | null = null;
 export function focusedCellEditor(): EditorView | null {
   return focusedCell;
 }
+
+/**
+ * The text pane that has focus in a diff or merge editor, or a preview (`embeddedEditorFocus`)
+ * (`editable`: only one that can be edited). Text actions that need nothing but the view run
+ * there, as in a file editor.
+ */
+export function focusedDiffPane(editable: boolean): EditorView | null {
+  const el = typeof document === "undefined" ? null : document.activeElement;
+  const view = el instanceof HTMLElement ? EditorView.findFromDOM(el) : null;
+  return view && !(editable && view.state.readOnly) ? view : null;
+}
+
+/**
+ * For a preview of a file outside the editor tabs (TODO, Find in Files): while it has focus it
+ * publishes `embeddedEditorFocus`, so the text actions that need only the view run on it, as in a
+ * diff pane, and the others stay off instead of running on the editor tab behind it.
+ */
+export const embeddedEditorFocus: Extension = ViewPlugin.fromClass(
+  class {
+    constructor(readonly view: EditorView) {}
+    update(update: ViewUpdate) {
+      if (update.focusChanged) setContext("embeddedEditorFocus", update.view.hasFocus);
+    }
+    destroy() {
+      if (this.view.hasFocus) setContext("embeddedEditorFocus", false);
+    }
+  },
+);
 
 /** Published by the custom editor owning the cell editors (a notebook); `null` once none has focus. */
 export function _setFocusedCellEditor(view: EditorView | null) {
@@ -933,10 +965,10 @@ export function markLibraryFile(path: string): void {
 export async function openCodeLocation(
   path: string,
   selection?: { line: number; col: number; endLine?: number; endCol?: number },
-  options: { focus?: boolean } = {},
+  options: { focus?: boolean; scroll?: "center" | "visible" } = {},
 ): Promise<void> {
   if (!isVirtualUri(path) && outsideProject(path)) navigatedLibraryFiles.add(path);
-  await maybeEditorService()?.openFile(path, { selection, focus: options.focus ?? true });
+  await maybeEditorService()?.openFile(path, { selection, scroll: options.scroll, focus: options.focus ?? true });
 }
 
 /**
@@ -972,6 +1004,8 @@ export interface DocumentAttachment {
   doc: number;
   /** Current document text; build the view's state from it. */
   text(): string;
+  /** Current document text as a CodeMirror snapshot, with UTF-16 offsets. */
+  contents(): Text;
   /** The document's line ending (detected on load, as the status bar shows). */
   lineEnding(): LineEnding;
   /** The document's language mode name (backend-assigned, as the editor tabs use). */
@@ -985,6 +1019,8 @@ export interface DocumentAttachment {
   subscribeExternalChanges(listener: (changes: ChangeSet) => void): () => void;
   /** Last view state, kept current while unmounted; use it when remounting this attachment. */
   editorState(): EditorState | null;
+  /** Formatting state with the document's Code Style and any contributed formatter. */
+  formattingState(): EditorState;
   /** Dispatch typing through the document history when `sharedHistory` was requested. */
   dispatchTransactions(transactions: readonly Transaction[], view: EditorView): void;
   /** Add to the view (one view at a time). */
@@ -1007,7 +1043,7 @@ export interface DocumentAttachment {
    * file, so Undo there reverts it too; else this view's. Before either exists,
    * applies the edit directly to the document.
    */
-  edit(changes: ChangeSpec, userEvent?: string): void;
+  edit(changes: ChangeSpec, userEvent?: string, annotations?: readonly Annotation<unknown>[]): void;
   /** Detach; the document closes when nothing else shows it. */
   release(): void;
 }
@@ -1015,6 +1051,8 @@ export interface DocumentAttachment {
 export interface DocumentAttachmentOptions {
   /** Record typing in the text tab's history when one exists. Use `dispatchTransactions` on the view. */
   sharedHistory?: boolean;
+  /** Load the history of an existing text tab that has yet to be shown. */
+  preserveTabHistory?: boolean;
 }
 
 let documentAttacher: ((path: string, options?: DocumentAttachmentOptions) => Promise<DocumentAttachment>) | null =

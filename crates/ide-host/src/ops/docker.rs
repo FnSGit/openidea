@@ -6,8 +6,9 @@ use crate::Host;
 use ide_command::command;
 use ide_core::{CancellationToken, IdeError, IdeResult, RequestId};
 use ide_docker::{
-    ComposeOp, ContainerOp, DockerContainerStats, DockerEndpoint, DockerEvent, DockerImageLayer, DockerLogLine,
-    DockerObject, DockerProcessList, DockerRegistry, DockerSettings, DockerSnapshot, PruneTarget, RegistryAuth,
+    ComposeOp, ContainerOp, DockerContainer, DockerContainerStats, DockerContainerStatsSample, DockerEndpoint,
+    DockerEvent, DockerImageLayer, DockerLogLine, DockerObject, DockerProcessList, DockerRegistry, DockerSettings,
+    DockerSnapshot, PruneTarget, RegistryAuth,
 };
 use ide_ssh::Tunnel;
 use std::collections::{BTreeMap, HashMap};
@@ -94,7 +95,50 @@ pub async fn docker_container_op(
     op: ContainerOp,
 ) -> IdeResult<()> {
     let endpoint = resolve(host, endpoint).await?;
-    host.blocking(move || ide_docker::container_op(&endpoint, &ids, op)).await
+    let local_data_dir = host.local_data_dir.clone();
+    host.blocking(move || {
+        ide_docker::container_op(&endpoint, &ids, op)?;
+        if matches!(op, ContainerOp::Start | ContainerOp::Restart) {
+            crate::ops::devcontainer::reapply_saved_overrides_for_containers(&local_data_dir, &endpoint, &ids);
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// The containers (running or not) that carry every `label` (`key` or `key=value`).
+pub(crate) async fn containers_with_labels(
+    host: &Host,
+    endpoint: DockerEndpoint,
+    labels: Vec<String>,
+) -> IdeResult<Vec<DockerContainer>> {
+    let endpoint = resolve(host, endpoint).await?;
+    host.blocking(move || ide_docker::containers(&endpoint, &labels)).await
+}
+
+/// The last `tail` lines of a container's log, without following it.
+pub(crate) async fn log_tail(
+    host: &Host,
+    endpoint: DockerEndpoint,
+    id: String,
+    tail: u32,
+    timestamps: bool,
+    cancel: CancellationToken,
+) -> IdeResult<Vec<DockerLogLine>> {
+    let endpoint = resolve(host, endpoint).await?;
+    host.blocking(move || {
+        let lines = std::sync::Mutex::new(Vec::new());
+        ide_docker::logs(&endpoint, &id, tail, false, timestamps, &cancel, &|batch| {
+            lines.lock().unwrap_or_else(|e| e.into_inner()).extend(batch)
+        })?;
+        Ok(lines.into_inner().unwrap_or_else(|e| e.into_inner()))
+    })
+    .await
+}
+
+pub(crate) async fn stop_containers(host: &Host, endpoint: DockerEndpoint, ids: Vec<String>) -> IdeResult<()> {
+    let endpoint = resolve(host, endpoint).await?;
+    host.blocking(move || ide_docker::container_op(&endpoint, &ids, ContainerOp::Stop)).await
 }
 
 #[command(trust = trusted)]
@@ -148,6 +192,77 @@ pub async fn docker_container_stats(
 ) -> IdeResult<DockerContainerStats> {
     let endpoint = resolve(host, endpoint).await?;
     host.blocking(move || ide_docker::container_stats(&endpoint, &id)).await
+}
+
+/// Streams live resource samples of a running container until it stops or the request is cancelled.
+#[command(trust = trusted)]
+pub async fn docker_container_stats_stream(
+    host: &Host,
+    request: RequestId,
+    endpoint: DockerEndpoint,
+    id: String,
+    on_sample: Channel<DockerContainerStatsSample>,
+) -> IdeResult<()> {
+    let endpoint = resolve(host, endpoint).await?;
+    cancellable(host, request, move |cancel| {
+        ide_docker::stream_container_stats(&endpoint, &id, cancel, &|sample| {
+            let _ = on_sample.send(sample);
+        })
+    })
+    .await
+}
+
+/// Dev container resource limits, live usage (`docker stats`), `hostRequirements` and OOM state.
+#[command(trust = trusted)]
+pub async fn docker_devcontainer_status(
+    host: &Host,
+    endpoint: DockerEndpoint,
+    folder: String,
+    config: String,
+    container_id: Option<String>,
+) -> IdeResult<crate::ops::devcontainer::DevContainerResourceStatus> {
+    let endpoint = resolve(host, endpoint).await?;
+    let local_data_dir = host.local_data_dir.clone();
+    host.blocking(move || {
+        crate::ops::devcontainer::inspect_status(
+            &local_data_dir,
+            &endpoint,
+            std::path::Path::new(&folder),
+            &config,
+            container_id.as_deref(),
+        )
+    })
+    .await
+}
+
+/// Saves (or clears, when both are `None`) the per-project, per-machine local resource limit
+/// override and applies any positive limit changes live via `docker update` without touching
+/// `devcontainer.json` or Docker Compose files.
+#[command(trust = trusted)]
+#[allow(clippy::too_many_arguments)]
+pub async fn docker_devcontainer_set_limits(
+    host: &Host,
+    endpoint: DockerEndpoint,
+    folder: String,
+    config: String,
+    container_id: Option<String>,
+    cpus: Option<f64>,
+    memory_bytes: Option<u64>,
+) -> IdeResult<crate::ops::devcontainer::DevContainerResourceStatus> {
+    let endpoint = resolve(host, endpoint).await?;
+    let local_data_dir = host.local_data_dir.clone();
+    host.blocking(move || {
+        crate::ops::devcontainer::set_limits(
+            &local_data_dir,
+            &endpoint,
+            std::path::Path::new(&folder),
+            &config,
+            container_id.as_deref(),
+            cpus,
+            memory_bytes,
+        )
+    })
+    .await
 }
 
 /// Disk usage per volume name (`docker system df -v`).
@@ -310,7 +425,10 @@ ide_command::domain!(
     docker_compose_op,
     docker_container_op,
     docker_container_stats,
+    docker_container_stats_stream,
     docker_container_top,
+    docker_devcontainer_set_limits,
+    docker_devcontainer_status,
     docker_disconnect,
     docker_events,
     docker_image_history,

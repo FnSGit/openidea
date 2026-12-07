@@ -4,7 +4,7 @@ import "./styles/global.css";
 import { installRepeatedDoubleClick } from "./platform/doubleClick";
 import { installErrorLogging, logError } from "./platform/errorLog";
 import { installImeKeyGuard } from "./platform/ime";
-import { installMiddleClickLinks } from "./platform/openUrl";
+import { installLinkClicks } from "./platform/openUrl";
 import { call, commands, isTauri } from "./platform/ipc";
 import { installPageSwipeTracking } from "./platform/pageSwipe";
 import { guessOs } from "./platform/platformInfo";
@@ -13,6 +13,7 @@ import { installReorderedTapClick } from "./platform/reordered-tap-click";
 import { hideSplash } from "./platform/splash";
 import { isWebMode } from "./platform/webBridge";
 import { installMiddleClickPasteGuard, installWebKitClipboardGuard } from "./platform/webkitClipboard";
+import { installMacCmdInputGuard } from "./platform/webkitCmdInput";
 import { prefetchLazyComponents } from "./ui";
 import { installFullscreenDragGuard, installWindowDrag, trackFullscreen } from "./workbench/window-drag";
 
@@ -43,24 +44,34 @@ export async function installCommonWindowBoot(): Promise<void> {
   }
 
   installRepeatedDoubleClick();
-  // WebKit only (bug 219670). In Chromium (the e2e browser) a scripted double-click stamps its
-  // second press like the release before it, which the shim would take for a reordered tap and
-  // click twice.
-  if (os === "macos" && !/Chrome|Firefox/.test(navigator.userAgent)) installReorderedTapClick();
+  // WebKit only (bug 219670 and spurious ⌘-punctuation text insertion). In Chromium (the e2e
+  // browser) a scripted double-click stamps its second press like the release before it, which the
+  // shim would take for a reordered tap and click twice.
+  if (os === "macos" && !/Chrome|Firefox/.test(navigator.userAgent)) {
+    installReorderedTapClick();
+    installMacCmdInputGuard();
+  }
   if (os === "linux" && desktop) {
     installWebKitClipboardGuard();
     installMiddleClickPasteGuard();
   }
   if (desktop) {
-    // A double click on the title bar fills the work area; the backend steps the frame once per
-    // presented webview frame, because AppKit's own zoom hides the page until the resize ends.
+    const fullscreen = os !== "macos" ? trackFullscreen() : () => false;
+    // On macOS, a double click on the title bar fills the work area; the backend steps the frame
+    // once per presented webview frame, because AppKit's own zoom hides the page until the resize
+    // ends. On Windows, leave toggleMaximize unset to use native Win32 maximize/restore.
     installWindowDrag({
-      toggleMaximize: () => call(commands.windowToggleZoom()).catch((e) => console.warn("cannot zoom the window", e)),
+      toggleMaximize:
+        os === "macos"
+          ? () => call(commands.windowToggleZoom()).catch((e) => console.warn("cannot zoom the window", e))
+          : undefined,
+      // Windows title-bar drag must not run in full screen (#6029).
+      isFullscreen: os === "windows" ? fullscreen : undefined,
     });
+    if (os !== "macos") installFullscreenDragGuard(fullscreen);
   }
-  if (os !== "macos" && desktop) installFullscreenDragGuard(trackFullscreen());
   installPointerFocus();
-  installMiddleClickLinks();
+  installLinkClicks();
   installImeKeyGuard();
   installErrorLogging();
   installPageSwipeTracking(window);

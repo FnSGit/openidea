@@ -386,7 +386,18 @@ test("a click in the User filter shows only that user's commits, without check m
   const item = (name: string) => page.getByRole("menuitem", { name, exact: true });
   const logAuthors = () => page.evaluate(() => (window as { logAuthors?: unknown }).logAuthors);
 
+  // The menu opens with the users known so far and fetches the list in the background.
   await user.click();
+  await page.keyboard.press("Escape");
+  await expect(async () => {
+    await user.click();
+    try {
+      await expect(item(alice)).toBeVisible({ timeout: 1000 });
+    } catch (e) {
+      await page.keyboard.press("Escape");
+      throw e;
+    }
+  }).toPass();
   await item(alice).click();
   await expect(user).toHaveText(`User: ${alice}`);
   await expect.poll(logAuthors).toEqual([alice]);
@@ -510,6 +521,31 @@ test("Git Log file selection stays in place and opens a diff on activation", asy
   await expect(secondDiff).toHaveAttribute("aria-selected", "true");
   await tree.press("Enter");
   await expect(firstDiff).toHaveAttribute("aria-selected", "true");
+});
+
+test("a Git Log file's diff opens in the diff window under the modal commit interface", async ({ workbench: page }) => {
+  await page.evaluate(async () => {
+    const h = window.__ipc.handlers;
+    h.vcs_commit_files = () => [{ path: "src/orders.ts", kind: "modified", oldPath: null }];
+    h.vcs_file_at = () => "const step = 1;\n";
+    const w = window as unknown as { diffLaunches: unknown[] };
+    w.diffLaunches = [];
+    h.window_open_diff = ({ diff }) => {
+      w.diffLaunches.push(diff);
+      return null;
+    };
+    const projectModule = "/src/platform/project.ts";
+    const { useProject } = await import(/* @vite-ignore */ projectModule);
+    const settings = structuredClone(useProject.getState().settings ?? {}) as Record<string, Record<string, unknown>>;
+    settings.vcs = { ...settings.vcs, commit: { ...(settings.vcs?.commit as object), nonModal: false } };
+    useProject.setState({ settings: settings as never });
+  });
+  await page.getByRole("listbox", { name: "Commits" }).getByRole("option").first().click();
+  await page.getByRole("tree", { name: "Changed files" }).getByRole("treeitem", { name: "orders.ts" }).dblclick();
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as { diffLaunches: { path: string }[] }).diffLaunches))
+    .toEqual([expect.objectContaining({ path: expect.stringMatching(/orders\.ts$/) })]);
+  await expect(page.getByRole("dialog", { name: /^orders\.ts/ })).toHaveCount(0);
 });
 
 test("Not Cherry-Picked Commits dims other rows while keeping unpicked commits readable", async ({

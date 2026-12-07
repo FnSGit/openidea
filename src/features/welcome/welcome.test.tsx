@@ -31,6 +31,7 @@ vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: () => ({ onDragDropEvent: async () => () => {} }),
 }));
 
+import { setLocale } from "@/platform/i18n";
 import { registerActions } from "@/platform/actions";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { usePlatform } from "@/platform/platformInfo";
@@ -277,7 +278,7 @@ describe("Welcome › Projects", () => {
     expect(screen.queryByLabelText("Search projects")).toBeNull();
   });
 
-  it("groups projects by Local and remote host in MRU order, folds hosts, and flattens on search", async () => {
+  it("shows local and remote projects in one MRU list, ignoring old collapsed hosts", async () => {
     recent = [
       { name: "gocommon", path: "/Users/me/git/gocommon", branch: "main", openedAtMs: 70 },
       { name: "openidea_all", path: "/Users/me/git/openidea_all", branch: null, openedAtMs: 40 },
@@ -308,32 +309,28 @@ describe("Welcome › Projects", () => {
         },
       ]),
     );
+    // Previously collapsed hosts must not hide any projects in the flat list.
+    localStorage.setItem("openidea.recent.collapsedHosts", JSON.stringify(["local", "ssh:dev@devbox:22"]));
     await renderWelcome();
     const options = () => screen.getAllByRole("option");
     expect(options().map((o) => o.textContent)).toEqual([
-      "SSH·dev@devbox:222",
-      expect.stringContaining("openidea_all/home/coder/git/openidea_all"),
-      expect.stringContaining("gocommon/home/coder/git/gocommon"),
-      "Local2",
+      expect.stringContaining("openidea_alldev@devbox:22:/home/coder/git/openidea_all"),
       expect.stringContaining("gocommon~/git/gocommonmain"),
+      expect.stringContaining("gocommondev@devbox:22:/home/coder/git/gocommon"),
       expect.stringContaining("openidea_all~/git/openidea_all"),
-      "WSL·Ubuntu1",
-      expect.stringContaining("openidea_all/home/me/git/openidea_all"),
+      expect.stringContaining("openidea_allUbuntu:/home/me/git/openidea_all"),
     ]);
-    // Grouped rows omit the redundant per-row RemoteHostPill while keeping the badge corner.
-    expect(options()[1]!.querySelector("[data-remote-badge]")).not.toBeNull();
-    expect(options()[1]!.querySelector('[data-remote-kind="ssh"]')).toBeNull();
+    expect(options().map((o) => !!o.querySelector("[data-remote-badge]"))).toEqual([true, false, true, false, true]);
+    expect(options().every((o) => !o.hasAttribute("aria-expanded"))).toBe(true);
 
-    // Folding SSH · dev@devbox:22 hides its 2 projects and persists across reloads.
-    fireEvent.click(options()[0]!);
-    expect(options()).toHaveLength(6);
-    expect(JSON.parse(localStorage.getItem("openidea.recent.collapsedHosts") ?? "[]")).toEqual(["ssh:dev@devbox:22"]);
-
-    // Searching flattens the list and restores per-row remote host pills even for folded hosts.
     const search = screen.getByLabelText("Search projects");
-    fireEvent.change(search, { target: { value: "openidea_all" } });
-    expect(options()).toHaveLength(3);
-    expect(options()[0]!.querySelector('[data-remote-kind="ssh"]')?.textContent).toContain("dev@devbox:22");
+    fireEvent.keyDown(search, { key: "ArrowDown" });
+    expect(options()[1]!.getAttribute("aria-selected")).toBe("true");
+    fireEvent.change(search, { target: { value: "devbox" } });
+    expect(options()).toHaveLength(2);
+    expect(options()[0]!.textContent).toContain("dev@devbox:22:/home/coder/git/openidea_all");
+    fireEvent.change(search, { target: { value: "" } });
+    expect(options()).toHaveLength(5);
   });
 
   it("excludes only the active remote location in RecentProjectsPopup, not a local folder at the same path", async () => {
@@ -374,9 +371,7 @@ describe("Welcome › Projects", () => {
         .getAllByRole("option")
         .map((o) => o.textContent);
       expect(texts).toEqual([
-        "SSH·mbp.local1",
-        expect.stringContaining("gocommon/Users/me/git/gocommon"),
-        "Local1",
+        expect.stringContaining("gocommonmbp.local:/Users/me/git/gocommon"),
         expect.stringContaining("openidea_all~/git/openidea_all"),
       ]);
     } finally {
@@ -396,6 +391,25 @@ describe("Welcome › navigation", () => {
     expect(screen.getByText("plugin page")).toBeTruthy();
     act(() => dispose());
     expect(screen.getByRole("button", { name: "Projects" }).getAttribute("aria-current")).toBe("page");
+  });
+
+  it("updates the navigation and selected page name when the language changes", async () => {
+    const dispose = registerSettingsPage({ id: "plugins", title: "Plugins", component: () => null });
+    try {
+      await renderWelcome();
+      const nav = screen.getByRole("navigation", { name: "Welcome" });
+      expect(within(nav).getByRole("button", { name: "Projects" })).toBeVisible();
+      await act(() => setLocale("zh"));
+      for (const name of ["项目", "自定义", "插件"]) {
+        const button = within(nav).getByRole("button", { name });
+        fireEvent.click(button);
+        expect(button).toHaveAttribute("aria-current", "page");
+        expect(screen.getByRole("region", { name })).toBeVisible();
+      }
+    } finally {
+      act(() => dispose());
+      await act(() => setLocale("en"));
+    }
   });
 
   it("Customize writes the global settings keys", async () => {

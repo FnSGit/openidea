@@ -638,7 +638,7 @@ mod tests {
         let gate = Arc::new((StdMutex::new(false), Condvar::new()));
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
         indexer.inner.write().read_gate = Some(gate.clone());
-        indexer.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
+        indexer.refresh_artifacts(&root, std::slice::from_ref(&artifact)).unwrap();
         wait_until(&indexer, &root, true);
 
         // A query made while the scanner is blocked returns at once, empty.
@@ -685,7 +685,7 @@ mod tests {
         let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"cached\"/>")]);
         let cache = root.join(".cache/plugins");
         let first = LibraryIndexer::new(cache.clone());
-        first.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
+        first.refresh_artifacts(&root, std::slice::from_ref(&artifact)).unwrap();
         wait_until(&first, &root, false);
         let second = LibraryIndexer::new(cache);
         let pending = second.search_classpath_text(&root, &query("cached"), 10, || None).unwrap();
@@ -716,7 +716,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let old = jar(tmp.path(), "mapper.jar", &[("a.xml", "<mapper namespace=\"old\"/>")]);
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
-        indexer.refresh_artifacts(&root, &[old.clone()]).unwrap();
+        indexer.refresh_artifacts(&root, std::slice::from_ref(&old)).unwrap();
         wait_until(&indexer, &root, false);
 
         // Replace the jar with new XML but keep the old stamp in the index;
@@ -768,7 +768,7 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "order order mountain\n")]);
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
-        indexer.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
+        indexer.refresh_artifacts(&root, std::slice::from_ref(&artifact)).unwrap();
         wait_until(&indexer, &root, false);
         let many = indexer.search_classpath_text(&root, &query("order"), 10, || None).unwrap();
         assert_eq!(many.matches.len(), 2, "both matches on one line are returned");
@@ -842,7 +842,7 @@ mod fix_round_two_tests {
         fs::create_dir_all(&cache).unwrap();
         let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"cached\"/>")]);
         let first = LibraryIndexer::new(cache.clone());
-        first.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
+        first.refresh_artifacts(&root, std::slice::from_ref(&artifact)).unwrap();
         let until = Instant::now() + Duration::from_secs(10);
         while first.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
             assert!(Instant::now() < until, "refresh did not finish within 10s");
@@ -1122,7 +1122,7 @@ mod fix_round_four_tests {
         let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"restart\"/>")]);
         let cache = root.join(".cache/plugins");
         let first = LibraryIndexer::new(cache.clone());
-        first.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
+        first.refresh_artifacts(&root, std::slice::from_ref(&artifact)).unwrap();
         idle(&first, &root);
         let cache_file = first.cache_file(&root);
         assert!(cache_file.exists(), "the first index was persisted");

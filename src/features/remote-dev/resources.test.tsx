@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { HostMetrics, RemoteSession } from "@/platform/ipc";
 import { useProject } from "@/platform/project";
 import { disableRemote, enableRemote, useRemote } from "@/platform/remote";
+import { closeChangeLimitsDialog, DevContainerLimitsDialogHost } from "./ChangeLimitsDialog";
 import { RemoteResources, RemoteResourcesDashboard } from "./RemoteResources";
 import { RemoteStatus } from "./RemoteStatus";
 import {
@@ -71,6 +72,7 @@ const sshSession = (host = "me@devbox", commands = ["host_metrics", "host_end_pr
 });
 
 afterEach(() => {
+  closeChangeLimitsDialog();
   disableRemote();
   useRemote.setState({ session: null, lost: null, takenOver: false, reconnecting: false });
   syncRemoteResourcesSession(null);
@@ -248,5 +250,174 @@ describe("remote resources widget and dashboard", () => {
     rerender(<RemoteStatus />);
     const disconnected = screen.getByRole("button", { name: "SSH: deng@thinkpad (disconnected)" });
     expect(disconnected.querySelector('[class*="lost"]')).not.toBeNull();
+  });
+
+  it("shows dev container CPU and memory limits next to live usage in status bar pill and popover", async () => {
+    const devStatus = {
+      configPath: "/Users/me/app/.devcontainer/devcontainer.json",
+      container: { id: "abcdef123456", name: "app-dev", state: "running", status: "Up 5 minutes", running: true },
+      limits: { cpus: 2, memoryBytes: 4 * GB, memorySwapBytes: null },
+      configuredLimits: {
+        cpus: 2,
+        memoryBytes: 4 * GB,
+        source: "devcontainerRunArgs" as const,
+        configPath: "/Users/me/app/.devcontainer/devcontainer.json",
+      },
+      localOverride: null,
+      pendingLimitRemoval: null,
+      usage: {
+        cpuPerc: "25.00%",
+        memUsage: "1.2GiB / 4GiB",
+        memPerc: "30.00%",
+        netIo: "1MB / 500kB",
+        blockIo: "0B / 0B",
+        pids: "12",
+      },
+      oom: null,
+      hostRequirements: {
+        met: true,
+        configPath: "/Users/me/app/.devcontainer/devcontainer.json",
+        requirements: { cpus: 2, memoryBytes: 4 * GB, storageBytes: null },
+        environment: {
+          hostCpus: 12,
+          hostMemoryBytes: 32 * GB,
+          hostStorageAvailableBytes: 100 * GB,
+          dockerCpus: 8,
+          dockerMemoryBytes: 8 * GB,
+          dockerOs: "OrbStack",
+        },
+        shortfalls: [],
+      },
+    };
+
+    const devMetrics: HostMetrics = {
+      ...sampleMetrics,
+      cpuPercent: 25,
+      cpuCores: 2,
+      memoryUsedBytes: 1.5 * GB,
+      memoryTotalBytes: 4 * GB,
+    };
+
+    expect(compactResourceText(devMetrics, devStatus)).toBe("25% / 2 CPU · 1.5G / 4G");
+    expect(resourceTooltip(devMetrics, 12, devStatus)).toContain("CPU 25% (limit 2 CPUs)");
+    expect(resourceTooltip(devMetrics, 12, devStatus)).toContain("devcontainer.json");
+
+    render(
+      <RemoteResourcesDashboard
+        hostLabel="Dev Container: app"
+        metrics={devMetrics}
+        devContainerResources={devStatus}
+        localFolder="/Users/me/app"
+        rttMs={12}
+        history={[{ cpuPercent: 25, memoryPercent: 37.5, netBytesPerSec: 1000, diskBytesPerSec: null, rttMs: 12 }]}
+      />,
+    );
+    expect(screen.getByText("Dev Container: app")).toBeTruthy();
+    expect(screen.getByText(/Limit 2 CPUs/)).toBeTruthy();
+    expect(screen.getByRole("group", { name: "Dev Container Limits" }).textContent).toContain("CPU: 2 CPUs");
+    expect(screen.getByRole("group", { name: "Dev Container Limits" }).textContent).toContain("Memory: 4 GB");
+    expect(screen.getByRole("button", { name: "Open Configuration" })).toBeTruthy();
+  });
+
+  it("opens Change Limits… from the dev container status bar popover and updates limits live", async () => {
+    const devSession: RemoteSession = {
+      target: { kind: "devContainer", folder: "/Users/me/app", config: "" },
+      root: "/workspaces/app",
+      host: "app-dev",
+      os: "linux",
+      commands: ["host_metrics"],
+      idlePolicy: null,
+      takenOver: false,
+    };
+    const initialStatus = {
+      configPath: "/Users/me/app/.devcontainer/devcontainer.json",
+      container: { id: "abcdef123456", name: "app-dev", state: "running", status: "Up 5 minutes", running: true },
+      limits: { cpus: 2, memoryBytes: 4 * GB, memorySwapBytes: 4 * GB },
+      configuredLimits: {
+        cpus: 2,
+        memoryBytes: 4 * GB,
+        source: "devcontainerRunArgs" as const,
+        configPath: "/Users/me/app/.devcontainer/devcontainer.json",
+      },
+      localOverride: null,
+      pendingLimitRemoval: null,
+      usage: {
+        cpuPerc: "25.00%",
+        memUsage: "1.2GiB / 4GiB",
+        memPerc: "30.00%",
+        netIo: "1MB / 500kB",
+        blockIo: "0B / 0B",
+        pids: "12",
+      },
+      oom: null,
+      hostRequirements: {
+        met: true,
+        configPath: "/Users/me/app/.devcontainer/devcontainer.json",
+        requirements: null,
+        environment: {
+          hostCpus: 12,
+          hostMemoryBytes: 32 * GB,
+          hostStorageAvailableBytes: 100 * GB,
+          dockerCpus: 8,
+          dockerMemoryBytes: 16 * GB,
+          dockerOs: "OrbStack",
+        },
+        shortfalls: [],
+      },
+    };
+    const updatedStatus = {
+      ...initialStatus,
+      limits: { cpus: 4, memoryBytes: 8 * GB, memorySwapBytes: 8 * GB },
+      localOverride: { cpus: 4, memoryBytes: 8 * GB },
+    };
+
+    const setLimitCalls: Array<{ cpus: number | null; memoryBytes: number | null }> = [];
+    mockIPC((cmd, payload) => {
+      if (cmd === "remote_invoke") {
+        const p = payload as { cmd: string };
+        if (p.cmd === "host_metrics") return JSON.stringify({ ...sampleMetrics, memoryUsedBytes: 1.5 * GB });
+      }
+      if (cmd === "remote_devcontainer_resources") return setLimitCalls.length ? updatedStatus : initialStatus;
+      if (cmd === "remote_devcontainer_set_limits") {
+        const p = payload as { cpus: number | null; memoryBytes: number | null };
+        setLimitCalls.push(p);
+        return updatedStatus;
+      }
+      return null;
+    });
+
+    act(() => enableRemote(devSession));
+    render(
+      <>
+        <RemoteResources />
+        <DevContainerLimitsDialogHost />
+      </>,
+    );
+
+    await act(async () => {
+      await refreshRemoteResources(false);
+    });
+    const pill = screen.getByRole("button", { name: /Remote host resources:/ });
+    await act(async () => {
+      fireEvent.click(pill);
+    });
+
+    const changeBtn = screen.getByRole("button", { name: "Change Limits…" });
+    await act(async () => {
+      fireEvent.click(changeBtn);
+    });
+
+    expect(screen.getByRole("dialog", { name: "Change Limits — app-dev" })).toBeTruthy();
+    fireEvent.change(screen.getByLabelText("CPUs"), { target: { value: "4" } });
+    fireEvent.change(screen.getByLabelText("Memory"), { target: { value: "8 GB" } });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    });
+
+    expect(setLimitCalls).toEqual([{ cpus: 4, memoryBytes: 8 * GB }]);
+    expect(useRemoteResources.getState().devContainerResources?.localOverride).toEqual({
+      cpus: 4,
+      memoryBytes: 8 * GB,
+    });
   });
 });

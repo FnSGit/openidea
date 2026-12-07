@@ -72,24 +72,6 @@ fn wit_package_engine_and_api_versions_agree() {
     }
     assert!(files > 1);
 }
-/// API 1.20 adds the controlled artifact access of the `build` interface:
-/// the resolved dependency jars of a project and the entries under them.
-#[test]
-fn api_120_adds_the_artifact_access_of_the_build_interface() {
-    assert_eq!(API_VERSION, "1.20");
-    let workspace = std::fs::read_to_string(repo().join("wit/workspace.wit")).unwrap();
-    assert!(workspace.contains("package openidea:plugin@1.20.0;"), "wit/workspace.wit is not API 1.20");
-    for declaration in ["record build-artifact", "record artifact-entry", "artifacts: func", "artifact-entries: func"] {
-        assert!(workspace.contains(declaration), "wit/workspace.wit does not declare `{declaration}`");
-    }
-}
-/// API 1.20 adds text search over the XML entries of resolved dependency jars.
-#[test]
-fn api_121_adds_classpath_text_search_to_the_build_interface() {
-    assert_eq!(API_VERSION, "1.20");
-    let workspace = std::fs::read_to_string(repo().join("wit/workspace.wit")).unwrap();
-    assert!(workspace.contains("search-classpath-text: func"), "wit/workspace.wit has no classpath text search");
-}
 
 /// The SDK ships its own copy of `wit/` (it builds outside this repository);
 /// it must be the API this host implements.
@@ -114,22 +96,27 @@ fn the_sdk_carries_the_hosts_wit() {
     }
 }
 
-/// The SDK the repository ships must target this host's API: a plugin built
-/// with it calls functions this host may not have.
+/// `MockHost::install()` grants every capability that takes no value, so plugin tests see what
+/// a fully granted plugin sees.
 #[test]
-fn the_sdk_targets_this_hosts_api() {
-    let source = std::fs::read_to_string(repo().join("sdk/rust/openidea-plugin/src/lib.rs")).unwrap();
-    let sdk = source
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("pub const API_VERSION: &str = \""))
-        .and_then(|v| v.split('"').next())
-        .expect("the SDK declares no API_VERSION");
-    assert_eq!(sdk, API_VERSION, "the SDK targets plugin API {sdk}, this host implements {API_VERSION}");
+fn the_sdk_mock_grants_every_capability_without_a_value() {
+    let mock = std::fs::read_to_string(repo().join("sdk/rust/openidea-plugin/src/mock.rs")).unwrap();
+    let list = mock.split_once("const ALL: &[&str] = &[").unwrap().1.split_once("];").unwrap().0;
+    let granted: Vec<&str> = list.split('"').skip(1).step_by(2).collect();
+    let parser = std::fs::read_to_string(repo().join("crates/ide-extension/src/capability.rs")).unwrap();
+    let fixed = parser.split_once("Ok(match s {").unwrap().1.split_once("_ => return Err").unwrap().0;
+    let names: Vec<&str> =
+        fixed.lines().filter_map(|line| line.trim().strip_prefix('"')?.split_once('"').map(|(n, _)| n)).collect();
+    assert!(names.len() > 10, "{names:?}");
+    for name in names {
+        assert!(granted.contains(&name), "MockHost::install() in the SDK does not grant {name:?}");
+        assert!(name.parse::<ide_extension::Capability>().is_ok());
+    }
 }
 
 #[test]
 fn the_version_check_runs_compatible_components_and_explains_the_rest() {
-    let host = v("1.19.0");
+    let host = v("1.23.0");
     for ok in [
         "1.0.0",
         "1.3.0",
@@ -149,19 +136,58 @@ fn the_version_check_runs_compatible_components_and_explains_the_rest() {
         "1.17.0",
         "1.18.0",
         "1.19.0",
+        "1.20.0",
+        "1.21.0",
+        "1.22.0",
+        "1.23.0",
         "1.0.0-rc.1",
     ] {
         assert_eq!(check_api(&v(ok), &host), Ok(()), "{ok}");
     }
-    let newer = check_api(&v("1.20.0"), &host).unwrap_err();
-    assert!(newer.contains("1.20") && newer.contains("update OpenIDEA"), "{newer}");
+    let newer = check_api(&v("1.24.0"), &host).unwrap_err();
+    assert!(newer.contains("1.24") && newer.contains("update OpenIDEA"), "{newer}");
     assert!(check_api(&v("2.0.0"), &host).unwrap_err().contains("update OpenIDEA"));
     let older = check_api(&v("0.2.0"), &host).unwrap_err();
-    assert!(older.contains("rebuild it with the 1.19 SDK"), "{older}");
+    assert!(older.contains("rebuild it with the 1.23 SDK"), "{older}");
     // 0.x: every minor is its own API.
     assert_eq!(check_api(&v("0.2.0"), &v("0.2.5")), Ok(()));
     assert!(check_api(&v("0.1.0"), &v("0.2.0")).is_err());
     assert!(check_api(&v("0.3.0"), &v("0.2.0")).is_err());
+}
+
+/// API 1.23 adds the controlled artifact access of the `build` interface:
+/// the resolved dependency jars of a project and the entries under them.
+#[test]
+fn api_123_adds_the_artifact_access_of_the_build_interface() {
+    assert_eq!(API_VERSION, "1.23");
+    let workspace = std::fs::read_to_string(repo().join("wit/workspace.wit")).unwrap();
+    assert!(workspace.contains("package openidea:plugin@1.23.0;"), "wit/workspace.wit is not API 1.23");
+    for declaration in
+        ["record build-artifact", "record artifact-entry", "dependency-artifacts: func", "artifact-entries: func"]
+    {
+        assert!(workspace.contains(declaration), "wit/workspace.wit does not declare `{declaration}`");
+    }
+}
+
+/// API 1.23 adds text search over the XML entries of resolved dependency jars.
+#[test]
+fn api_123_adds_classpath_text_search_to_the_build_interface() {
+    assert_eq!(API_VERSION, "1.23");
+    let workspace = std::fs::read_to_string(repo().join("wit/workspace.wit")).unwrap();
+    assert!(workspace.contains("search-classpath-text: func"), "wit/workspace.wit has no classpath text search");
+}
+
+/// The SDK the repository ships must target this host's API: a plugin built
+/// with it calls functions this host may not have.
+#[test]
+fn the_sdk_targets_this_hosts_api() {
+    let source = std::fs::read_to_string(repo().join("sdk/rust/openidea-plugin/src/lib.rs")).unwrap();
+    let sdk = source
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("pub const API_VERSION: &str = \""))
+        .and_then(|v| v.split('"').next())
+        .expect("the SDK declares no API_VERSION");
+    assert_eq!(sdk, API_VERSION, "the SDK targets plugin API {sdk}, this host implements {API_VERSION}");
 }
 
 #[test]

@@ -10,11 +10,13 @@ const defaultFindFiles: SeDeps["findFiles"] = async (q) =>
   q ? [{ path: "/p/src/OrderController.kt", relPath: "src/OrderController.kt", score: 1, indices: [4, 5, 6] }] : [];
 let findFiles = defaultFindFiles;
 let findSymbols: SeDeps["findSymbols"] = async () => [];
+let workspaceSymbols: SeDeps["workspaceSymbols"] = undefined;
 let settings: NonNullable<SeDeps["settings"]> = async () => [];
 const textSearch = vi.fn<SeDeps["searchText"]>(async () => {});
 const fakeDeps = (): SeDeps => ({
   findFiles: (...args) => findFiles(...args),
   findSymbols: (...args) => findSymbols(...args),
+  ...(workspaceSymbols ? { workspaceSymbols } : {}),
   settings: () => settings(),
   categories: () => contributions.searchCategories(),
   searchText: (...args) => textSearch(...args),
@@ -70,23 +72,33 @@ const { usePlatform } = await import("@/platform/platformInfo");
 const { allActions } = await import("@/platform/actions");
 (globalThis as unknown as { __actions: typeof allActions }).__actions = allActions;
 const { SearchEverywhereOverlay } = await import("../everywhere/SearchEverywhere");
-const { showSearchEverywhere, hideSearchEverywhere, useSearchEverywhere, pushSearchHistory, searchHistory } =
-  await import("../everywhere/store");
+const {
+  showSearchEverywhere,
+  hideSearchEverywhere,
+  setIncludeNonProject,
+  useSearchEverywhere,
+  pushSearchHistory,
+  searchHistory,
+} = await import("../everywhere/store");
 const { FindInFilesOverlay } = await import("../find/FindInFiles");
 const { TEXT_SEARCH_OPTIONS_KEY, loadTextSearchOptions, showFindPopup, hideFindPopup, useFindPopup } =
   await import("../find/store");
 const { defaultPreset, useKeymap } = await import("@/platform/keymap");
+const { resetLibrarySourceOrigins, useLibrarySourceOrigins } = await import("@/platform/libraryOrigin");
 
 const tick = () => act(() => new Promise((r) => setTimeout(r, 100)));
 
 beforeEach(() => {
   findFiles = defaultFindFiles;
   findSymbols = async () => [];
+  workspaceSymbols = undefined;
   settings = async () => [];
+  resetLibrarySourceOrigins();
   textSearch.mockClear();
   useFindPopup.setState({ caseSensitive: false, wholeWord: false, isRegex: false });
   localStorage.removeItem(TEXT_SEARCH_OPTIONS_KEY);
   localStorage.removeItem(RECENT_FILES_SIZE_KEY);
+  localStorage.removeItem("openidea.search.everywhereSize.v1");
   vi.mocked(openLocation).mockClear();
 });
 
@@ -617,6 +629,7 @@ describe("Search Everywhere multi-selection", () => {
         container: null,
         path: `/p/${name}.ts`,
         relPath: `${name}.ts`,
+        definition: true,
         score: 1,
         indices: [0],
         range: { start: { line, col: 2 }, end: { line, col: 5 } },
@@ -1026,4 +1039,87 @@ it("restarts a custom query restored before its debounce expires", async () => {
   await act(async () => resolve({ items: [], hasMore: false }));
   expect(screen.getByText("Fresh route")).toBeVisible();
   act(remove);
+});
+
+describe("Search Everywhere resize", () => {
+  it("is resizable, persists its size globally, and keeps that size when empty", async () => {
+    render(<SearchEverywhereOverlay />);
+    act(() => showSearchEverywhere("all"));
+    await tick();
+
+    const dialog = screen.getByRole("dialog", { name: "Search Everywhere" });
+    expect(dialog).not.toHaveAttribute("data-resized");
+    expect(within(dialog).getByRole("separator", { name: "Resize" })).toBeInTheDocument();
+
+    fireEvent.pointerDown(within(dialog).getByRole("separator", { name: "Resize" }), {
+      button: 0,
+      clientX: 0,
+      clientY: 0,
+    });
+    fireEvent.pointerMove(window, { buttons: 1, clientX: 820, clientY: 520 });
+    fireEvent.pointerUp(window);
+
+    expect(dialog).toHaveAttribute("data-resized");
+    expect([dialog.style.width, dialog.style.height]).toEqual(["820px", "520px"]);
+    expect(JSON.parse(localStorage.getItem("openidea.search.everywhereSize.v1")!)).toEqual({ w: 820, h: 520 });
+
+    act(() => hideSearchEverywhere());
+    act(() => showSearchEverywhere("classes", { query: "" }));
+    await tick();
+
+    const reopened = screen.getByRole("dialog", { name: "Search Everywhere" });
+    expect(reopened).toHaveAttribute("data-resized");
+    expect([reopened.style.width, reopened.style.height]).toEqual(["820px", "520px"]);
+  });
+
+  it("clamps stored sizes to the minimum dimensions", async () => {
+    localStorage.setItem("openidea.search.everywhereSize.v1", JSON.stringify({ w: 200, h: 100 }));
+    render(<SearchEverywhereOverlay />);
+    act(() => showSearchEverywhere("classes", { query: "" }));
+    await tick();
+
+    const dialog = screen.getByRole("dialog", { name: "Search Everywhere" });
+    expect(dialog).toHaveAttribute("data-resized");
+    expect([dialog.style.width, dialog.style.height]).toEqual(["480px", "240px"]);
+  });
+
+  it("updates library symbol row location reactively once sourceOrigin resolves", async () => {
+    const cached = "/Users/u/Library/Caches/java-analyzer/sources/src/0123456789abcdef/java/util/ArrayList.java";
+    workspaceSymbols = async () => [
+      {
+        name: "ArrayList",
+        kind: "class",
+        container: "java.util",
+        location: { path: cached, uri: null, range: { start: { line: 10, col: 0 }, end: { line: 10, col: 9 } } },
+      },
+    ];
+    render(<SearchEverywhereOverlay />);
+    act(() => {
+      setIncludeNonProject(true);
+      showSearchEverywhere("classes", { query: "ArrayList" });
+    });
+    await tick();
+
+    const results = within(document.getElementById("se-results")!);
+    // Before sourceOrigin arrives, only the fallback package is shown.
+    expect(results.getByText("ArrayList")).toBeInTheDocument();
+    expect(results.queryByText("java.base")).toBeNull();
+
+    // Once sourceOrigin resolves, the symbol row updates in place to the JDK module / archive name.
+    act(() => {
+      useLibrarySourceOrigins.setState({
+        byPath: {
+          [cached]: {
+            archive: "/jdk-21/lib/src.zip",
+            entry: "java.base/java/util/ArrayList.java",
+            binaryArchive: "/jdk-21/lib/modules",
+            decompiled: false,
+          },
+        },
+        version: 1,
+      });
+    });
+    expect(results.getByText("java.base")).toBeInTheDocument();
+    act(() => setIncludeNonProject(false));
+  });
 });

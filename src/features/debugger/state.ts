@@ -14,11 +14,13 @@ import {
   commands,
   isTauri,
   isCancelled,
+  nextRequestId,
   type DebugCapabilities,
   type DebugEvent,
   type DebugSessionId,
   type JvmBackendState,
   type LaunchConfig,
+  type RequestId,
   type RunId,
   type RunConfig,
   type Scope,
@@ -27,6 +29,7 @@ import {
   type Variable,
 } from "@/platform/ipc";
 import { confirmTerminate } from "@/workbench/confirmTerminate";
+import { openCodeLocation } from "@/editor/api";
 import {
   maybeEditorService,
   notifications,
@@ -35,7 +38,7 @@ import {
   toolWindowService,
   useDebugRunSessions,
 } from "@/workbench/contributions";
-import { startedPort } from "@/platform/serverPort";
+import { startedServer, type StartedServer } from "@/platform/serverPort";
 import { breakpointsOf, consumeTemporary, flushBreakpoints, refreshStates, resetStatuses } from "./breakpoints/store";
 import { interpolateLog, logParts, suspends } from "./breakpoints/model";
 import { syncSpecial, useSpecialBreakpoints } from "./breakpoints/special";
@@ -101,6 +104,8 @@ export interface DebugSession {
   frames: StackFrame[];
   /** Why the selected thread's frames could not be loaded (Threads & Variables offers a retry). */
   framesError?: string | null;
+  /** Why the selected frame's downloaded (Source Link) source could not be opened. */
+  sourceError?: { frame: number; message: string } | null;
   selectedFrame: number | null;
   /** Breakpoint hits in this session. */
   hits: number;
@@ -499,8 +504,11 @@ function replaceFinished(name: string, configId?: string, defer = false): Replac
  * An attach to `process` this soon after a session on it ended may be to such a JVM.
  */
 const RELISTEN_MS = 3000;
-export function justDetached(process: RunId | null | undefined): boolean {
+/** The JVM debuggers, whose test workers reconnect to the same run (`DebugToolWindow`'s `JVM_ADAPTERS`). */
+const JDWP_ADAPTERS = new Set(["java-debug", "kotlin-debug-adapter", "kotlin-lsp"]);
+export function justDetached(process: RunId | null | undefined, adapter?: string): boolean {
   if (process == null) return false;
+  if (adapter && !JDWP_ADAPTERS.has(adapter)) return false;
   const now = Date.now();
   return Object.values(useDebug.getState().sessions).some(
     (s) => s.process === process && s.status === "terminated" && s.endedAt != null && now - s.endedAt < RELISTEN_MS,
@@ -523,6 +531,7 @@ export function publishContext() {
           status: paused ? ("paused" as const) : session.status,
           processId: session.process,
           httpPort: sessionHttpPort(session.id),
+          httpPath: sessionHttpPath(session.id),
           rerun: session.runConfig || session.launch ? () => void rerunSession(session.id) : null,
           rerunInPlace:
             session.runConfig || session.launch ? () => void rerunSession(session.id, { show: false }) : null,
@@ -586,26 +595,37 @@ export function publishContext() {
 
 /**
  * The HTTP port the session's application announced on its console ("Tomcat started on
- * port 8080"), the same embedded web server line the Run console is parsed for. Kept per
- * session, so the Services node keeps the port after the line scrolls out of the buffer.
+ * port 8080 with context path '/api'"), the same embedded web server line the Run console
+ * is parsed for. Kept per session, so the Services node keeps it after the line scrolls out
+ * of the buffer.
  */
-const announcedPorts = new Map<DebugSessionId, number>();
+const announcedServers = new Map<DebugSessionId, StartedServer>();
 
-export function sessionHttpPort(id: DebugSessionId): number | undefined {
-  let port: number | undefined;
+function sessionServer(id: DebugSessionId): StartedServer | undefined {
+  let found: StartedServer | undefined;
   for (const line of useDebug.getState().console[id] ?? []) {
-    const found = startedPort(line.text);
-    if (found !== null) port = found;
+    const started = startedServer(line.text);
+    if (started !== null) found = started;
   }
-  if (port !== undefined) announcedPorts.set(id, port);
-  else port = announcedPorts.get(id);
-  return port;
+  if (found) announcedServers.set(id, found);
+  else found = announcedServers.get(id);
+  return found;
 }
 
-/** Republishes Services metadata only when a console announced a port it had not shown yet. */
+export function sessionHttpPort(id: DebugSessionId): number | undefined {
+  return sessionServer(id)?.port;
+}
+
+/** The servlet context path the same line reported, "" when it reported none. */
+export function sessionHttpPath(id: DebugSessionId): string {
+  return sessionServer(id)?.path ?? "";
+}
+
+/** Republishes Services metadata only when a console announced an address it had not shown yet. */
 function republishForPorts() {
   const published = useDebugRunSessions.getState().serviceSessions;
-  if (published.some((d) => d.httpPort !== sessionHttpPort(d.id))) publishContext();
+  if (published.some((d) => d.httpPort !== sessionHttpPort(d.id) || (d.httpPath ?? "") !== sessionHttpPath(d.id)))
+    publishContext();
 }
 
 /** Sessions attached to a process Run started: their Console follows its output. */
@@ -984,6 +1004,8 @@ export async function startSession(
     show?: boolean;
     /** Starts the backend session instead of `debugStart` (a notebook kernel's debugger). */
     start?: () => Promise<DebugSessionId>;
+    /** What "Install and Debug" repeats instead of this session alone (a debugger whose program starts once it listens). */
+    retry?: () => void;
   } = {},
 ): Promise<DebugSessionId | null> {
   if (!isTauri()) {
@@ -991,7 +1013,7 @@ export async function startSession(
     return null;
   }
   // Attaching to a JVM that may be gone: the finished session stays until the attach succeeds.
-  const afterDetach = justDetached(options.process);
+  const afterDetach = justDetached(options.process, launch.adapter);
   const previousActive = useDebug.getState().active;
   // The finished tab stays in place until the new session appears there.
   let replaced =
@@ -1095,7 +1117,12 @@ export async function startSession(
         actions: [
           {
             label: missing.action ?? "Install and Debug",
-            run: () => void executeAction("tools.install", missing.tool).then(() => startSession(launch, options)),
+            run: () =>
+              void executeAction("tools.install", missing.tool).then(() => {
+                if (missing.manual) return;
+                if (options.retry) options.retry();
+                else void startSession(launch, options);
+              }),
           },
         ],
       });
@@ -1110,6 +1137,11 @@ export async function startSession(
     });
     return null;
   }
+}
+
+/** Names the run a session debugs, once that run has started: Stop then ends it too. */
+export function linkProcess(id: DebugSessionId, process: RunId) {
+  patch(id, { process });
 }
 
 /** Stops an associated Run process through its owner, which records the user's stop intent. */
@@ -1232,7 +1264,11 @@ export async function rerunSession(id: DebugSessionId, options: { show?: boolean
     // A session debugged in place from Services reruns there too.
     const show = options.show ?? (root.inPlace ? false : undefined);
     if (root.runConfig)
-      await executeAction("run.debugConfig", show === false ? { config: root.runConfig, show: false } : root.runConfig);
+      await executeAction("run.debugConfig", {
+        config: root.runConfig,
+        saved: true,
+        ...(show === false ? { show: false } : {}),
+      });
     else await startSession(launch!, { show });
   } finally {
     rerunOf = null;
@@ -1296,9 +1332,12 @@ function markTerminated(id: DebugSessionId) {
   patch(id, { status: "terminated", endedAt: Date.now(), frames: [], selectedFrame: null, stoppedThread: null });
   const st = useDebug.getState();
   if (st.active === id && !rerunning.has(id)) {
-    // Prefer another live session (e.g. the parent of a finished child).
-    const other = sessionsInTabOrder(st.sessions).find(isLive);
-    if (other) useDebug.setState({ active: other.id });
+    // A finished child hands selection back to its live parent. A stopped root
+    // session keeps its own tab selected (IDEA leaves it there as finished)
+    // instead of jumping to the first live tab.
+    const parentId = st.sessions[id]?.parent;
+    const parent = parentId != null ? st.sessions[parentId] : undefined;
+    if (parent && isLive(parent)) useDebug.setState({ active: parent.id });
   }
   if (!Object.values(useDebug.getState().sessions).some(isLive)) {
     resetStatuses();
@@ -1334,13 +1373,50 @@ export function selectFrame(id: DebugSessionId, frameId: number, reveal = true) 
   updateExecutionPoint();
   const s = useDebug.getState().sessions[id];
   const frame = s?.frames.find((f) => f.id === frameId);
-  if (reveal && useDebug.getState().active === id && frame?.path) {
-    void maybeEditorService()?.openFile(frame.path, {
-      selection: { line: frame.line, col: frame.column },
-      focus: false,
-    });
-  }
+  if (reveal && useDebug.getState().active === id && frame)
+    // Stepping keeps the code still while the execution line is on screen; another frame is centred.
+    void openFrameSource(id, frame, false, frame === topFrame(s?.frames ?? []) ? "visible" : "center");
   void loadLocals(id, frameId);
+}
+
+let sourceFetch: RequestId | null = null;
+
+/**
+ * Opens a frame's source at its line. A Source Link file (`sourceUrl`) is downloaded first and
+ * opens read-only like library sources; a newer frame cancels a download still running. A frame
+ * without source (`missingSource`) opens nothing: Frames says why.
+ */
+async function openFrameSource(
+  id: DebugSessionId,
+  frame: StackFrame,
+  focus: boolean,
+  scroll: "center" | "visible" = "center",
+) {
+  if (sourceFetch != null) void commands.cancelRequest(sourceFetch).catch(() => {});
+  sourceFetch = null;
+  if (useDebug.getState().sessions[id]?.sourceError) patch(id, { sourceError: null });
+  if (!frame.path || frame.missingSource) return;
+  const selection = { line: frame.line, col: frame.column };
+  if (!frame.sourceUrl) {
+    await maybeEditorService()?.openFile(frame.path, { selection, scroll, focus });
+    return;
+  }
+  const request = nextRequestId();
+  sourceFetch = request;
+  let path: string;
+  try {
+    path = await call(commands.debugFetchSource(request, frame.sourceUrl));
+  } catch (e) {
+    if (sourceFetch !== request) return;
+    sourceFetch = null;
+    if (!isCancelled(e))
+      patch(id, { sourceError: { frame: frame.id, message: e instanceof Error ? e.message : String(e) } });
+    return;
+  }
+  // Another frame was opened meanwhile.
+  if (sourceFetch !== request) return;
+  sourceFetch = null;
+  await openCodeLocation(path, selection, { focus, scroll });
 }
 
 /**
@@ -1460,13 +1536,13 @@ export async function showExecutionPoint(id: DebugSessionId) {
   const top = cur?.frames.find((f) => f.path && f.presentationHint !== "label");
   if (!cur || !top) return;
   selectFrame(id, top.id, false);
-  await revealFrame(top, true);
+  await revealFrame(top, true, "visible");
 }
 
 /** Opens a frame's source at its line (Jump to Source, F4). */
-export async function revealFrame(frame: StackFrame, focus: boolean) {
-  if (!frame.path) return;
-  await maybeEditorService()?.openFile(frame.path, { selection: { line: frame.line, col: frame.column }, focus });
+export async function revealFrame(frame: StackFrame, focus: boolean, scroll: "center" | "visible" = "center") {
+  const id = useDebug.getState().active;
+  if (id != null) await openFrameSource(id, frame, focus, scroll);
 }
 
 export function updateExecutionPoint() {
@@ -1784,7 +1860,7 @@ export function resetSessions() {
   pendingOutput.length = 0;
   cancelOutputFlush();
   ansiStreams.clear();
-  announcedPorts.clear();
+  announcedServers.clear();
   serverPages.clear();
   pendingDropped.clear();
   useDebug.setState({ sessions: {}, active: null, console: {}, consoleDropped: {}, stopSeq: 0, variablesEpoch: 0 });

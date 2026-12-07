@@ -7,6 +7,7 @@
  */
 import { useEffect, useId, useState } from "react";
 import clsx from "clsx";
+import { MAX_CODE_INSIGHT_FILE_SIZE_MB } from "@/platform/editorSettings";
 import { commands, isTauri } from "@/platform/ipc";
 import { Checkbox, Icon, Radio, type IconName } from "@/ui";
 import { Row, SearchLabel, Select } from "../../components/Form";
@@ -208,6 +209,20 @@ const GENERAL = editorPage({
       ],
     },
     {
+      title: "Large Files",
+      items: [
+        {
+          t: "number",
+          key: `${P}.maxCodeInsightFileSizeMb`,
+          label: "Maximum file size for code insight",
+          min: 1,
+          max: MAX_CODE_INSIGHT_FILE_SIZE_MB,
+          unit: "MiB",
+          hint: "Reopen files to apply the new limit.",
+        },
+      ],
+    },
+    {
       title: "Save Files",
       items: [
         {
@@ -337,7 +352,14 @@ const APPEARANCE = editorPage({
           t: "check",
           key: `${P}.appearance.indentGuides`,
           label: "Show indent guides",
-          children: [{ t: "check", key: `${P}.appearance.rainbowIndentGuides`, label: "Rainbow indent guides" }],
+          children: [
+            {
+              t: "check",
+              key: `${P}.appearance.rainbowIndentGuides`,
+              label: "Rainbow indent guides",
+              children: [{ t: "check", key: `${P}.appearance.rainbowIndentGuidesFill`, label: "Fill indent levels" }],
+            },
+          ],
         },
       ],
     },
@@ -989,7 +1011,7 @@ const CODE_EDITING = editorPage({
   id: "editor.codeEditing",
   title: "Code Editing",
   order: 21,
-  keywords: ["highlight", "quick documentation", "hover", "error"],
+  keywords: ["highlight", "quick documentation", "hover", "error", "diagnostic", "source", "tooltip"],
   sections: [
     {
       title: "Highlight on Caret Movement",
@@ -1026,6 +1048,12 @@ const CODE_EDITING = editorPage({
           t: "check",
           key: `${P}.codeEditing.nextErrorErrorsOnly`,
           label: "Next error action goes to high priority problems only",
+        },
+        {
+          t: "check",
+          key: `${P}.codeEditing.showDiagnosticSourceOnHover`,
+          label: "Show diagnostic source and code on hover",
+          hint: "Shows the language server and rule code beneath each problem in editor tooltips. The Problems tool window always shows them.",
         },
       ],
     },

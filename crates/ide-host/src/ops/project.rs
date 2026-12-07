@@ -116,6 +116,13 @@ pub fn apply_setting(host: &Arc<Host>, window: &str, key: &str) {
     if key == "mcpServer" || key.starts_with("mcpServer.") {
         host.mcp.apply(host);
     }
+    if key == "agents" || key == "agents.automations" || key.starts_with("agents.automations.") {
+        let h = host.clone();
+        host.runtime.spawn_blocking(move || {
+            h.automations.sync_boot_service(&h);
+            h.automations.broadcast_changed(&h);
+        });
+    }
     if key == "terminal" || key.starts_with("terminal.") {
         super::term::apply_output_rate(host, window);
     }
@@ -216,6 +223,7 @@ pub fn project_workspace_member_set(
                 p.settings.reload();
                 p.sink.emit(IdeEvent::SettingsChanged { key: key.clone() });
             }
+            p.invalidate_scans();
             p.refresh_index_scope();
             p.sink.emit(IdeEvent::ProjectRootsChanged { root: p.root.clone().into() });
         }
@@ -233,6 +241,12 @@ pub fn cancel_request(host: &Host, id: RequestId) {
 #[command(trust = always)]
 pub fn cancel_task(id: TaskId) -> bool {
     ide_core::task::cancel(id)
+}
+
+/// Snapshot of running host-level background tasks for newly opened windows.
+#[command(trust = always)]
+pub fn active_tasks(host: &Host) -> Vec<crate::clone::ActiveTask> {
+    host.active_tasks()
 }
 
 #[command(trust = always)]
@@ -272,6 +286,7 @@ pub fn save_workspace(host: &Host, window: &str, name: &str, paths: Vec<std::pat
         let workspace = ide_workspace::workspace::Workspace::save(&project.root, name, paths, false)?;
         keep_attachment_private(&project.root, &workspace)?;
     }
+    project.invalidate_scans();
     refresh_workspace(&project);
     Ok(info(&project))
 }
@@ -405,7 +420,7 @@ pub fn set_settings(
         None => host.global_settings.set(SettingsScope::Global, key, value)?,
     };
     if let Some(p) = &current {
-        p.documents.set_file_defaults(ide_workspace::FileDefaults::from_settings(&settings, Some(&p.root)));
+        p.documents.set_settings_defaults(ide_workspace::FileDefaults::from_settings(&settings, Some(&p.root)));
     }
     // A global value reaches every other open project too.
     if !project_scope {
@@ -416,10 +431,13 @@ pub fn set_settings(
             let effective = project.settings.reload();
             project
                 .documents
-                .set_file_defaults(ide_workspace::FileDefaults::from_settings(&effective, Some(&project.root)));
+                .set_settings_defaults(ide_workspace::FileDefaults::from_settings(&effective, Some(&project.root)));
         }
     }
     let affected = || if project_scope { current.iter().cloned().collect() } else { host.projects() };
+    for project in affected() {
+        project.invalidate_scans();
+    }
     if key == "editor" || key == "editor.encodings" || key == "editor.encodings.nativeToAscii" {
         let affected = affected();
         host.runtime.spawn_blocking(move || {
@@ -489,12 +507,14 @@ pub fn set_settings(
             project.agents.notify_mcp_servers_changed();
         }
     }
-    // A skill or memory policy change re-resolves the modes; an idle session restarts to pick them up.
+    // A skill, memory, or agent-plugin policy change re-resolves the modes; an idle session restarts to pick them up.
     if key == "agents"
         || key == "agents.skills"
         || key.starts_with("agents.skills.")
         || key == "agents.memory"
         || key.starts_with("agents.memory.")
+        || key == "agents.plugins"
+        || key.starts_with("agents.plugins.")
     {
         for project in affected() {
             project.agents.notify_mcp_servers_changed();
@@ -505,6 +525,8 @@ pub fn set_settings(
     let code_style = key == "editor"
         || key == "editor.codeStyle"
         || key.starts_with("editor.codeStyle.")
+        || key == "editor.inlay"
+        || key.starts_with("editor.inlay.")
         || key == "inspections"
         || key.starts_with("inspections.")
         || key == "files"
@@ -516,6 +538,8 @@ pub fn set_settings(
     let toolchain = ["languages", "tools", "languageServers", "projectStructure"]
         .iter()
         .any(|k| key == *k || key.starts_with(&format!("{k}.")));
+    // Changing the UI language restarts running language servers so they re-initialize with the new locale.
+    let appearance_locale = key == "appearance" || key == "appearance.locale";
     // A run target chosen as the Python interpreter (or changed) needs a snapshot of its libraries.
     if ["languages", "languages.python", "languages.python.interpreter", "runTargets"].contains(&key) {
         for project in affected() {
@@ -523,9 +547,11 @@ pub fn set_settings(
         }
     }
     // Code style only reaches servers as settings (e.g. jdtls' formatter profile); builds don't depend on it.
-    if code_style || toolchain {
+    if code_style || toolchain || appearance_locale {
         for project in affected() {
-            if toolchain && let Some(bridge) = &project.kotlin_bridge {
+            if (toolchain || appearance_locale)
+                && let Some(bridge) = &project.kotlin_bridge
+            {
                 bridge.schedule();
             }
             let lsp = project.lsp.clone();
@@ -603,6 +629,7 @@ pub async fn gh_set_project_account(
 
 ide_command::domain!(
     project:
+    active_tasks,
     cancel_request,
     cancel_task,
     close_project,

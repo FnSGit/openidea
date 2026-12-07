@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { GeneratorInfo } from "@/bindings";
+import type { Field, GeneratorInfo } from "@/bindings";
 import { NewProjectDialog, NewProjectOverlay, showNewProject } from "../NewProject";
 
 const mocks = vi.hoisted(() => ({
@@ -9,6 +9,9 @@ const mocks = vi.hoisted(() => ({
   create: vi.fn(),
   open: vi.fn(),
   detect: vi.fn(),
+  tauri: false,
+  xcodeIcon: vi.fn(),
+  requirements: vi.fn(),
 }));
 const empty: GeneratorInfo = {
   id: "empty",
@@ -17,6 +20,9 @@ const empty: GeneratorInfo = {
   icon: "folder",
   order: 0,
   description: "An empty folder to add files to.",
+  platforms: [],
+  section: "",
+  namePattern: null,
   git: true,
   fields: [],
   directory: null,
@@ -35,8 +41,43 @@ const dotnet: GeneratorInfo = {
       default: "",
       visible: {},
       hint: "",
+      remember: false,
     },
   ],
+};
+const text = (id: string, label: string, def: string, extra: Partial<Field> = {}, readonly = false): Field => ({
+  id,
+  label,
+  kind: { type: "text", pattern: null, placeholder: "", readonly },
+  default: def,
+  visible: {},
+  hint: "",
+  remember: false,
+  ...extra,
+});
+const appleApp: GeneratorInfo = {
+  ...empty,
+  id: "apple-app",
+  name: "App",
+  group: "Swift",
+  icon: "project-apple-app",
+  description: "A SwiftUI app in an Xcode project.",
+  platforms: ["multiplatform", "ios", "macos"],
+  section: "Application",
+  namePattern: "^[\\p{L}\\p{N}_][\\p{L}\\p{N}_ -]*$",
+  fields: [
+    text("org", "Organization Identifier:", "com.example", { remember: true }),
+    text("bundle", "Bundle Identifier:", "{{org}}.{{name|bundle}}", {}, true),
+  ],
+};
+const appleFramework: GeneratorInfo = {
+  ...appleApp,
+  id: "apple-framework",
+  name: "Framework",
+  icon: "project-apple-framework",
+  description: "A Swift framework in an Xcode project.",
+  platforms: ["ios", "macos"],
+  section: "Framework & Library",
 };
 vi.mock("@tauri-apps/api/core", async (original) => ({
   ...(await original<typeof import("@tauri-apps/api/core")>()),
@@ -48,14 +89,16 @@ vi.mock("@/platform/ipc", async (original) => {
   const actual = await original<typeof import("@/platform/ipc")>();
   return {
     ...actual,
+    isTauri: () => mocks.tauri,
     commands: {
       ...actual.commands,
-      scaffoldCatalog: () => Promise.resolve([empty, dotnet]),
+      scaffoldCatalog: () => Promise.resolve([empty, dotnet, appleApp, appleFramework]),
       sdkDetect: mocks.detect,
-      scaffoldRequirements: () => Promise.resolve({ status: "ok", data: [] }),
+      scaffoldRequirements: mocks.requirements,
       scaffoldFreeName: mocks.freeName,
       scaffoldTargetTaken: mocks.taken,
       scaffoldCreate: mocks.create,
+      xcodeAppIcon: mocks.xcodeIcon,
     },
   };
 });
@@ -65,6 +108,9 @@ vi.mock("../windows", async (original) => ({
 }));
 
 const ok = <T,>(data: T) => Promise.resolve({ status: "ok" as const, data });
+beforeEach(() => {
+  mocks.requirements.mockImplementation(() => ok([]));
+});
 const nameInput = () => screen.getByLabelText("Name:");
 const createButton = () => screen.getByRole("button", { name: "Create" });
 
@@ -80,6 +126,21 @@ describe("File › New Project… name and location", () => {
   afterEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+  });
+
+  it("drops the previous generator's missing-tool warning as soon as another generator is chosen", async () => {
+    let pending = false;
+    mocks.requirements.mockImplementation((id: string) => {
+      if (id !== "dotnet") return pending ? new Promise(() => {}) : ok([]);
+      return ok([{ program: "dotnet", min: null, found: null, satisfied: false, hint: "" }]);
+    });
+    render(<NewProjectOverlay />);
+    act(() => showNewProject());
+    fireEvent.click(await screen.findByRole("option", { name: ".NET" }));
+    expect(await screen.findByText(/dotnet is not installed/)).toBeInTheDocument();
+    pending = true;
+    fireEvent.click(screen.getByRole("option", { name: "Empty Project" }));
+    expect(screen.queryByText(/dotnet is not installed/)).toBeNull();
   });
 
   it("starts where the last project was created, named after the first free untitled folder", async () => {
@@ -182,5 +243,113 @@ describe("File › New Project… SDK fields", () => {
     fireEvent.click(createButton());
     await waitFor(() => expect(mocks.create).toHaveBeenCalled());
     expect(mocks.create.mock.calls[0]?.[0]).toMatchObject({ generator: "dotnet", values: { sdk: "8.0.404" } });
+  });
+});
+
+describe("File › New Project… Xcode Project", () => {
+  beforeEach(() => {
+    localStorage.setItem("openidea.newProject.location", "/work/projects");
+    mocks.freeName.mockImplementation(() => ok("untitled"));
+    mocks.taken.mockImplementation(() => ok(false));
+    mocks.create.mockImplementation(() => ok("/work/projects/My App"));
+    mocks.open.mockResolvedValue(undefined);
+  });
+  afterEach(() => {
+    vi.clearAllMocks();
+    localStorage.clear();
+  });
+
+  const openChooser = async () => {
+    render(<NewProjectOverlay />);
+    act(() => showNewProject());
+    fireEvent.click(await screen.findByRole("option", { name: "Xcode Project" }));
+  };
+
+  it("lists the Xcode templates as one entry that opens a chooser of platform tabs and sections", async () => {
+    await openChooser();
+    expect(screen.queryByRole("option", { name: "App" })).toBeInTheDocument();
+    // The templates themselves are not entries of the generator list.
+    expect(screen.getAllByRole("option", { name: "Xcode Project" })).toHaveLength(1);
+    expect(screen.getByRole("tab", { name: "iOS" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("listbox", { name: "Application" })).toBeInTheDocument();
+    expect(screen.getByRole("listbox", { name: "Framework & Library" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Multiplatform" }));
+    expect(screen.queryByRole("option", { name: "Framework" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "macOS" }));
+    fireEvent.change(screen.getByLabelText("Filter templates"), { target: { value: "frame" } });
+    expect(screen.queryByRole("option", { name: "App" })).toBeNull();
+    expect(screen.getByRole("option", { name: "Framework" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("Filter templates"), { target: { value: "zzz" } });
+    expect(screen.getByText("No templates match the filter")).toBeInTheDocument();
+  });
+
+  it("shows the installed Xcode's icon on the entry, else the Xcode glyph", async () => {
+    render(<NewProjectOverlay />);
+    act(() => showNewProject());
+    const entry = await screen.findByRole("option", { name: "Xcode Project" });
+    // Outside the desktop app (and when Xcode is missing) the bundled glyph is drawn.
+    expect(entry.querySelector("img")).toBeNull();
+    expect(entry.querySelector("svg, [data-icon]")).not.toBeNull();
+    expect(mocks.xcodeIcon).not.toHaveBeenCalled();
+  });
+
+  it("asks the desktop app for the installed Xcode's icon", async () => {
+    mocks.tauri = true;
+    mocks.xcodeIcon.mockResolvedValue("data:image/png;base64,AAAA");
+    try {
+      render(<NewProjectDialog onClose={() => {}} />);
+      const entry = await screen.findByRole("option", { name: "Xcode Project" });
+      await waitFor(() => expect(entry.querySelector("img")).toHaveAttribute("src", "data:image/png;base64,AAAA"));
+    } finally {
+      mocks.tauri = false;
+    }
+  });
+
+  it("finds the Xcode Project entry by platform, framework and template words", async () => {
+    render(<NewProjectOverlay />);
+    act(() => showNewProject());
+    const search = await screen.findByLabelText("Search generators");
+    for (const q of ["iOS", "macOS", "App", "SwiftUI", "Xcode", "framework"]) {
+      fireEvent.change(search, { target: { value: q } });
+      expect(screen.getAllByRole("option", { name: "Xcode Project" }), q).toHaveLength(1);
+    }
+    fireEvent.change(search, { target: { value: "django" } });
+    expect(screen.queryByRole("option", { name: "Xcode Project" })).toBeNull();
+  });
+
+  it("goes on to the options, previews the bundle identifier and submits the platform", async () => {
+    await openChooser();
+    fireEvent.click(screen.getByRole("tab", { name: "Multiplatform" }));
+    fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+    const productName = await screen.findByLabelText("Product Name:");
+    fireEvent.change(productName, { target: { value: "My App" } });
+    fireEvent.change(screen.getByLabelText("Organization Identifier:"), { target: { value: "com.acme" } });
+    const bundle = screen.getByLabelText("Bundle Identifier:");
+    expect(bundle).toHaveValue("com.acme.My-App");
+    expect(bundle).toHaveAttribute("readonly");
+
+    fireEvent.change(productName, { target: { value: "My+App" } });
+    expect(await screen.findByText(/Use letters, digits, spaces/)).toBeInTheDocument();
+    expect(createButton()).toBeDisabled();
+    fireEvent.change(productName, { target: { value: "My App" } });
+    await waitFor(() => expect(createButton()).toBeEnabled());
+    fireEvent.click(createButton());
+    await waitFor(() => expect(mocks.create).toHaveBeenCalled());
+    expect(mocks.create.mock.calls[0]?.[0]).toMatchObject({
+      generator: "apple-app",
+      name: "My App",
+      values: { platform: "multiplatform", org: "com.acme", bundle: "com.acme.My-App" },
+    });
+    expect(JSON.parse(localStorage.getItem("openidea.newProject.remembered") ?? "{}")).toEqual({ org: "com.acme" });
+  });
+
+  it("offers the organization identifier used last, and Back returns to the templates", async () => {
+    localStorage.setItem("openidea.newProject.remembered", JSON.stringify({ org: "org.last" }));
+    await openChooser();
+    fireEvent.doubleClick(screen.getByRole("option", { name: "Framework" }));
+    expect(await screen.findByLabelText("Organization Identifier:")).toHaveValue("org.last");
+    fireEvent.click(screen.getByRole("button", { name: "Back" }));
+    expect(screen.getByRole("option", { name: "Framework" })).toHaveAttribute("aria-selected", "true");
   });
 });

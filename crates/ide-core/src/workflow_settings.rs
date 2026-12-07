@@ -27,6 +27,49 @@ pub struct VcsSettings {
     pub mappings: VcsMappings,
     /// Settings › Version Control › GitHub: per-project GitHub CLI account selection.
     pub github: GithubSettings,
+    /// Settings › Version Control › Subversion.
+    pub svn: SvnSettings,
+}
+
+/// Settings › Version Control › Subversion (`vcs.svn`).
+/// Branch and tag URL layout configured for one Subversion repository.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SvnBranchConfig {
+    /// Trunk URL (e.g. `https://svn.example.com/repos/project/trunk`).
+    pub trunk_url: String,
+    /// Folders holding branches/tags (e.g. `["https://svn.example.com/repos/project/branches"]`).
+    pub branch_locations: Vec<String>,
+}
+
+/// Settings › Version Control › Subversion (`vcs.svn`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SvnSettings {
+    /// Path to the svn executable; empty = auto-detect.
+    pub executable: String,
+    /// Run svn as if in a terminal: its password, passphrase and certificate prompts open
+    /// dialogs. Off, svn runs with `--non-interactive` and a rejected login asks once.
+    pub interactive: bool,
+    /// Pass `--config-dir config_dir` to every svn command.
+    pub use_custom_config_dir: bool,
+    pub config_dir: String,
+    /// Configured trunk/branch locations keyed by normalized repository root URL or WC root.
+    pub branch_configurations: std::collections::BTreeMap<String, SvnBranchConfig>,
+}
+
+impl Default for SvnSettings {
+    /// Interactive except on Windows: svn there asks on the console, which an IDE's child
+    /// process has hidden, so a prompt could not be answered (not verified on Windows yet).
+    fn default() -> Self {
+        Self {
+            executable: String::new(),
+            interactive: !cfg!(windows),
+            use_custom_config_dir: false,
+            config_dir: String::new(),
+            branch_configurations: std::collections::BTreeMap::new(),
+        }
+    }
 }
 
 /// Settings › Version Control › GitHub (`vcs.github`).
@@ -80,6 +123,7 @@ impl Default for VcsSettings {
             issue_navigation: Vec::new(),
             mappings: VcsMappings::default(),
             github: GithubSettings::default(),
+            svn: SvnSettings::default(),
         }
     }
 }
@@ -447,12 +491,15 @@ pub struct BuildSettings {
     pub open_tool_window: String,
     /// When to focus the Build tool window: `always` | `onError` | `never`.
     pub focus_tool_window: String,
+    /// Build an Xcode project in the background when xcode-build-server has no build log to read
+    /// yet, so cross-file code insight works before the first Run.
+    pub xcode_index_build: bool,
 }
 
 impl Default for BuildSettings {
     fn default() -> Self {
         // Builds open the tool window without taking focus.
-        Self { open_tool_window: "always".into(), focus_tool_window: "never".into() }
+        Self { open_tool_window: "always".into(), focus_tool_window: "never".into(), xcode_index_build: true }
     }
 }
 
@@ -529,6 +576,8 @@ pub struct DebuggerSettings {
     pub flutter_hot_reload_on_save: bool,
     /// Java: whether to reload changed classes into running debug sessions after compilation.
     pub hot_swap_after_compile: HotSwapPolicy,
+    /// Built-in Server: starting loopback port for `/api/file/<path>:<line>` requests.
+    pub built_in_server_port: u16,
     pub python: PythonDebuggerSettings,
     pub cpp: CppDebuggerSettings,
 }
@@ -552,6 +601,7 @@ impl Default for DebuggerSettings {
             debug_server_page: false,
             flutter_hot_reload_on_save: true,
             hot_swap_after_compile: HotSwapPolicy::Ask,
+            built_in_server_port: 63342,
             python: PythonDebuggerSettings::default(),
             cpp: CppDebuggerSettings::default(),
         }
@@ -634,7 +684,6 @@ pub struct TerminalSettings {
     pub override_ide_shortcuts: bool,
     pub shell_integration: bool,
     pub highlight_hyperlinks: bool,
-    pub highlight_selection: bool,
     /// Highlights typed commands the IDE recognises; Run Highlighted Command runs them with it.
     pub run_commands_using_ide: bool,
     pub option_as_meta: bool,
@@ -674,7 +723,6 @@ impl Default for TerminalSettings {
             override_ide_shortcuts: true,
             shell_integration: true,
             highlight_hyperlinks: true,
-            highlight_selection: true,
             run_commands_using_ide: true,
             option_as_meta: false,
             escape_to_editor: false,
@@ -696,6 +744,8 @@ impl Default for TerminalSettings {
 #[serde(default, rename_all = "camelCase")]
 pub struct ActionsOnSaveSettings {
     pub optimize_imports: bool,
+    /// Rearrange code: class members in arrangement order, for the languages that have it.
+    pub rearrange: bool,
     /// Run code cleanup (`source.fixAll`).
     pub cleanup: bool,
 }

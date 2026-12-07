@@ -7,6 +7,7 @@ import clsx from "clsx";
 import type { Diagnostic, Severity } from "@/bindings";
 import { call, commands } from "@/platform/ipc";
 import { useEditorRegistry } from "@/editor/api";
+import { useFileTabSize } from "@/editor/core/fileTabSize";
 import { previewColors } from "@/editor/lineTokens";
 import { executeAction } from "@/platform/actions";
 import { formatBinding, hasPrimaryModifier, hostBinding, shortcutLabel } from "@/platform/keymap";
@@ -234,13 +235,21 @@ function useCurrentPath(): string | null {
   return currentProblemsPath(text, useSyncExternalStore(subscribeActiveInput, activeInput));
 }
 
-function ProblemsToolbar({ orientation }: { orientation: "horizontal" | "vertical" }) {
+function ProblemsToolbar({
+  orientation,
+  onCollapseAll,
+}: {
+  orientation: "horizontal" | "vertical";
+  onCollapseAll: (collapse: boolean) => void;
+}) {
   const show = useProblemsView((s) => s.show);
   const toggle = useProblemsView((s) => s.toggle);
   return (
     <Toolbar aria-label="Problems actions" orientation={orientation} className={styles.toolbar}>
       <IconButton icon="arrow-up" action="navigate.prevOccurrence" size="small" />
       <IconButton icon="arrow-down" action="navigate.nextOccurrence" size="small" />
+      <IconButton icon="expand-all" title="Expand All" size="small" onClick={() => onCollapseAll(false)} />
+      <IconButton icon="collapse-all" title="Collapse All" size="small" onClick={() => onCollapseAll(true)} />
       <IconButton icon="error" title="Show Errors" size="small" pressed={show.error} onClick={() => toggle("error")} />
       <IconButton
         icon="warning"
@@ -414,6 +423,7 @@ export function ProblemsView() {
     );
 
   const selected = target(lead);
+  const previewTabSize = useFileTabSize(selected?.path ?? null);
   const treeView = (
     <Tree<Node>
       aria-label="Problems"
@@ -479,7 +489,20 @@ export function ProblemsView() {
   );
   const list = (
     <div className={clsx(styles.results, sideDocked && styles.resultsStacked)}>
-      <ProblemsToolbar orientation={sideDocked ? "horizontal" : "vertical"} />
+      <ProblemsToolbar
+        orientation={sideDocked ? "horizontal" : "vertical"}
+        onCollapseAll={(collapse) =>
+          // Touch only the files shown; the rest keep their state for the other tab.
+          setCollapsed((prev) => {
+            const s = new Set(prev);
+            for (const { key } of roots) {
+              if (collapse) s.add(key);
+              else s.delete(key);
+            }
+            return s;
+          })
+        }
+      />
       {treeView}
     </div>
   );
@@ -505,6 +528,7 @@ export function ProblemsView() {
                 highlights={selected ? [diagHighlight(selected.d)] : []}
                 load={previewText}
                 colorize={previewColors}
+                tabSize={previewTabSize}
               />
             </SplitPanel>
           </SplitGroup>

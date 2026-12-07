@@ -4,6 +4,7 @@
  * value is coerced to the type of its default, so a malformed TOML entry
  * falls back to the default instead of reaching the editor.
  */
+import { BUNDLED_MONO_FAMILY, monoFontFamily } from "./fonts";
 import { useProject } from "./project";
 
 export interface TextAttributesOverride {
@@ -113,11 +114,16 @@ export function lineCommentStyleFor(
   };
 }
 
+export const MAX_CODE_INSIGHT_FILE_SIZE_MB = 50;
+
 export const EDITOR_EXTRA_DEFAULTS = {
+  maxCodeInsightFileSizeMb: 5,
   customSchemes: {} as CustomColorSchemes,
   colorOverrides: {} as Record<string, Record<string, TextAttributesOverride>>,
   /** Color Scheme › Language Defaults › Semantic highlighting (rainbow locals / parameters). */
   semanticHighlighting: false,
+  /** Color Scheme › Language Defaults › Dim inactive preprocessor code (clangd's #if branches). */
+  dimInactiveCode: true,
   /** Docstring markup format the Python editor highlights (`plain` disables tag parsing). */
   docstringFormat: "rest" as DocstringFormat,
   /** Color Scheme › Language Defaults › Rainbow brackets. */
@@ -166,6 +172,8 @@ export const EDITOR_EXTRA_DEFAULTS = {
     whitespaceTrailing: true,
     indentGuides: true,
     rainbowIndentGuides: false,
+    /** Rainbow indent guides › Fill indent levels: draw each guide as a faint filled step. */
+    rainbowIndentGuidesFill: false,
     hardWrapGuides: true,
     intentionBulb: true,
     renderDocComments: false,
@@ -243,11 +251,13 @@ export const EDITOR_EXTRA_DEFAULTS = {
     quickDocOnHover: true,
     quickDocDelay: 500,
     nextErrorErrorsOnly: true,
+    showDiagnosticSourceOnHover: true,
     stickyLinesMax: 5,
     stickyLinesDisabledLanguages: [] as string[],
   },
   inlay: {
     types: true,
+    jsTsTypes: true,
     parameters: true,
     other: true,
     closingLabels: true,
@@ -350,8 +360,33 @@ export function fontWeightVars(main: unknown, bold: unknown): Record<"--fw-code"
   };
 }
 
+/**
+ * Editor › Font's family (with its fallback), size and line height, which file text draws with
+ * wherever it is shown. An empty value leaves the theme's `--font-mono`, `--fs-code`, `--lh-code`.
+ */
+export function editorFontVars(
+  settings: unknown,
+): Record<"--openidea-editor-font" | "--openidea-editor-font-size" | "--openidea-editor-line-height", string> {
+  const editor = isObj(settings) && isObj(settings.editor) ? settings.editor : {};
+  const family = typeof editor.fontFamily === "string" ? editor.fontFamily : undefined;
+  const fallback = editorPrefs(settings).fallbackFont.trim();
+  const px = (v: unknown) => (typeof v === "number" && v > 0 ? `${v}px` : "");
+  return {
+    "--openidea-editor-font":
+      (family && family !== BUNDLED_MONO_FAMILY) || fallback
+        ? monoFontFamily(family, fallback, "var(--font-mono)")
+        : "",
+    "--openidea-editor-font-size": px(editor.fontSize),
+    "--openidea-editor-line-height": px(editor.lineHeight),
+  };
+}
+
 export function validateEditorExtras(raw: unknown): EditorExtras {
   const out = coerceLike(raw, EDITOR_EXTRA_DEFAULTS);
+  const limit = out.maxCodeInsightFileSizeMb;
+  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_CODE_INSIGHT_FILE_SIZE_MB) {
+    out.maxCodeInsightFileSizeMb = EDITOR_EXTRA_DEFAULTS.maxCodeInsightFileSizeMb;
+  }
   if (!["active", "all"].includes(out.general.wheelZoomScope)) out.general.wheelZoomScope = "active";
   if (!["ask", "always", "never"].includes(out.autoImport.importsOnPaste)) out.autoImport.importsOnPaste = "ask";
   if (!["above", "caret", "trim"].includes(out.smartKeys.linePasteMode)) out.smartKeys.linePasteMode = "above";

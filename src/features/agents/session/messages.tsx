@@ -1,29 +1,45 @@
-import type { AgentEntry, AgentImage, AgentTask } from "@/bindings";
+import type { AgentEntry, AgentImage } from "@/bindings";
 import { useTx } from "@/platform/i18n";
-import { isImeKey } from "@/platform/ime";
 import { call, commands, isTauri } from "@/platform/ipc";
 import { isMacHost } from "@/platform/keymap";
-import { basename } from "@/platform/project";
+import { basename, useProject } from "@/platform/project";
 import { Button, copyText, fileIconName, Icon, IconButton, T } from "@/ui";
 import { notifications } from "@/workbench/contributions";
 import clsx from "clsx";
 import { memo, useLayoutEffect, useRef, useState, type CSSProperties, type RefObject } from "react";
 import { AgentReply, MessageActions, ReplyActions } from "../AgentReply";
 import { CliSignInDialog } from "@/workbench/CliSignInDialog";
+import { Composer } from "../Composer";
 import { ImageStrip } from "../ImageStrip";
 import { ReferencedText } from "../ReferenceChip";
 import styles from "../Session.module.css";
 import { SubmitButton } from "../SubmitButton";
 import { useAgentSettings } from "../agentSettings";
-import { messageTokens, parseMention } from "../composerModel";
+import { canSend, messageTokens, parseMention, resolveTyped, toPrompt, type FileRef } from "../composerModel";
+import { prependImagePrompt } from "../composerImages";
 import { formatDuration, formatSentAt, userMessageText } from "../conversation";
 import { isSignInErrorMessage, useAgentErrorText } from "../loginHint";
-import { isBusy, recoveryDividerLabel, type ReplyTimes, type ReplyTurn } from "../model";
+import { canForkAt, isBusy, recoveryDividerLabel, type ReplyTimes, type ReplyTurn } from "../model";
 import { useRevealedText } from "../reveal";
-import { forkTask, refreshProviders, rerunFrom, resendMessage, useAgents } from "../store";
-import { PermissionLine, QuestionForm, type QuestionAnswer } from "./QuestionForm";
-import { providerName, samePropsExcept, type UserEntry } from "./shared";
+import {
+  NO_COMMANDS,
+  composerDraft,
+  forkTask,
+  refreshProviders,
+  removeComposerDraft,
+  rerunFrom,
+  resendMessage,
+  retrySubmittedDraft,
+  submittedDraft,
+  updateComposer,
+  useAgentCommands,
+  useAgents,
+} from "../store";
+import { PermissionLine, QuestionForm, QuestionRecord, type QuestionAnswer } from "./QuestionForm";
+import { providerName, type RowTask, samePropsExcept, type UserEntry } from "./shared";
 import { SubagentCard, ThoughtEntry, ToolEntry } from "./toolEntries";
+
+const NO_IMAGES: AgentImage[] = [];
 
 /** When a message was sent, or when the turn behind a reply finished, and how long it took. */
 function MessageTime({
@@ -56,7 +72,7 @@ function AgentMessage({
   working,
   onDiagramDrawn,
 }: {
-  task: AgentTask;
+  task: RowTask;
   text: string;
   turnCount: number;
   reply?: ReplyTurn;
@@ -96,7 +112,7 @@ function AgentMessage({
 }
 
 interface EntryProps {
-  task: AgentTask;
+  task: RowTask;
   entry: AgentEntry;
   /** Number of the turn this message started (from 0), when it started one. */
   turn: number | null;
@@ -208,16 +224,12 @@ function EntryView({
       if (!entry.questions?.length) return null;
       return <QuestionForm key={entry.id} task={task} entry={entry} questions={entry.questions} drafts={drafts} />;
     case "question":
+      if (entry.chosen) return <QuestionRecord task={task} entry={entry} />;
       return (
-        <div className={clsx(styles.permissionLine, entry.chosen ? styles.permissionDone : styles.permissionAsking)}>
-          <Icon name={!entry.chosen ? "warning" : entry.chosen === "Skipped" ? "minus" : "check"} size={14} />
+        <div className={clsx(styles.permissionLine, styles.permissionAsking)}>
+          <Icon name="warning" size={14} />
           <div className={styles.permissionBody}>
             <span className={styles.permissionTitle}>{entry.title}</span>
-            {entry.chosen && (
-              <span className={styles.permissionRecord}>
-                {entry.chosen === "Skipped" ? <T>Skipped</T> : entry.chosen}
-              </span>
-            )}
           </div>
         </div>
       );
@@ -242,17 +254,68 @@ export const Entry = memo(
   }),
 );
 
-function AgentErrorEntry({ task, message }: { task: AgentTask; message: string }) {
+/** Offers recovery for the current writer conflict without replacing the saved conversation. */
+function AgentErrorEntry({ task, message }: { task: RowTask; message: string }) {
   const [signingIn, setSigningIn] = useState(false);
+  const [recovering, setRecovering] = useState(false);
   const text = useAgentErrorText(message);
   const providerCanSignIn = useAgents((s) => s.providers.find((p) => p.id === task.provider)?.canSignIn ?? false);
+  const providerBase = useAgents((s) => s.providers.find((p) => p.id === task.provider)?.base ?? task.provider);
+  const entries = useAgents((s) => s.entries.get(task.id));
   const canSignIn = isTauri() && providerCanSignIn && isSignInErrorMessage(message);
+  const locked =
+    providerBase === "codex" &&
+    task.status === "failed" &&
+    task.error === message &&
+    message.includes("already has an active writer");
+  const lastUser = locked
+    ? entries?.findLast((entry): entry is UserEntry => entry.type === "user" && !entry.steered)
+    : undefined;
   const name = providerName(task.provider);
+  // Restore the unsent message alongside any text typed since the failed attempt.
+  const recover = async (fork: boolean) => {
+    setRecovering(true);
+    try {
+      const original =
+        (lastUser && submittedDraft(task.id, lastUser.text)) ??
+        (lastUser ? { text: lastUser.text, images: lastUser.images ?? [], files: [] } : undefined);
+      if (!fork) {
+        if (original) await retrySubmittedDraft(task.id, original);
+        return;
+      }
+      const target = await forkTask(task.id, null);
+      if (target && original) {
+        const draft = composerDraft(task.id);
+        updateComposer(target, {
+          ...prependImagePrompt(draft, original),
+          files: [...original.files, ...draft.files],
+        });
+      }
+    } catch (error) {
+      notifications().notify({
+        level: "error",
+        title: fork ? "Couldn't fork the task" : "Couldn't retry the message",
+        body: String(error),
+      });
+    } finally {
+      setRecovering(false);
+    }
+  };
   return (
     <div className={styles.error} role="alert">
       <Icon name="error" size={14} />
       <div className={styles.errorContent}>
         <span>{text}</span>
+        {locked && (
+          <div>
+            <Button size="small" disabled={recovering || !lastUser} onClick={() => void recover(false)}>
+              <T>Retry</T>
+            </Button>
+            <Button size="small" disabled={recovering} onClick={() => void recover(true)}>
+              <T>Fork</T>
+            </Button>
+          </div>
+        )}
         {canSignIn && (
           <div>
             <Button size="small" onClick={() => setSigningIn(true)}>
@@ -281,7 +344,7 @@ function UserMessage({
   turn,
   turnCount,
 }: {
-  task: AgentTask;
+  task: RowTask;
   entry: UserEntry;
   turn: number | null;
   turnCount: number;
@@ -291,12 +354,13 @@ function UserMessage({
   const [editWidth, setEditWidth] = useState<number | null>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
   if (entry.recovery) {
+    const attempt = entry.retryAttempt;
     return (
       <div className={styles.recoveryDivider} role="separator">
         <span className={styles.recoveryRule} aria-hidden="true" />
         <span className={styles.recoveryPill}>
           <Icon name="agent-resume" size={12} />
-          <span>{tx(recoveryDividerLabel(entry.recovery))}</span>
+          <span>{attempt != null ? tx`Retry ${attempt}` : tx(recoveryDividerLabel(entry.recovery))}</span>
           <MessageTime sentMs={entry.sentMs ?? null} doneMs={null} />
         </span>
         <span className={styles.recoveryRule} aria-hidden="true" />
@@ -306,14 +370,12 @@ function UserMessage({
   const failed = (title: string) => (e: unknown) => notifications().notify({ level: "error", title, body: String(e) });
   const fail = failed("Couldn't send the message");
   const archived = task.status === "archived";
-  const idle = !archived && !isBusy(task.status) && turn !== null;
-  const { fork = false, rollback = false } = task.capabilities ?? {};
+  const { rollback = false } = task.capabilities ?? {};
   // Editing and running again from a message need an agent that can drop turns.
   const inPlace = !archived && rollback && turn !== null;
-  // A copy up to an earlier turn drops the later ones from the copied session.
-  const canFork = idle && fork && (rollback || turn === turnCount - 1);
+  const canFork = turn !== null && canForkAt(task, turn, turnCount);
   const text = userMessageText(entry.text);
-  const images = entry.images ?? [];
+  const images = entry.images ?? NO_IMAGES;
   const startEditing = () => {
     const width = bubbleRef.current?.getBoundingClientRect().width ?? 0;
     setEditWidth(width > 0 ? width : null);
@@ -380,13 +442,16 @@ function UserMessage({
       </div>
       {editing && turn !== null ? (
         <MessageEditor
+          key={`edit:${task.id}:${turn}`}
+          task={task}
+          turn={turn}
           initial={text}
           initialImages={images}
           initialWidth={editWidth}
           later={turn < turnCount - 1}
           onCancel={() => setEditing(false)}
-          onSend={async (nextText, nextImages) => {
-            if (await rerunFrom(task.id, turn, nextText, nextImages)) setEditing(false);
+          onSend={async (nextText, nextImages, nextFiles) => {
+            if (await rerunFrom(task.id, turn, nextText, nextImages, undefined, nextFiles)) setEditing(false);
           }}
         />
       ) : (
@@ -410,8 +475,24 @@ function UserMessage({
   );
 }
 
-/** An earlier message edited where it is: sending runs the conversation again from it. */
+/** File mentions already written in `text`, so they render as chips while editing. */
+function mentionFilesOf(text: string, cwd: string): FileRef[] {
+  const seen = new Set<string>();
+  const out: FileRef[] = [];
+  for (const token of messageTokens(text)) {
+    if (token.kind !== "file") continue;
+    const mention = parseMention(token.value);
+    if (!mention || seen.has(mention.rel)) continue;
+    seen.add(mention.rel);
+    out.push({ path: resolveTyped(cwd, mention.rel), rel: mention.rel });
+  }
+  return out;
+}
+
+/** An earlier message edited in place using the full Composer: sending runs the conversation again from it. */
 function MessageEditor({
+  task,
+  turn,
   initial,
   initialImages,
   initialWidth,
@@ -419,6 +500,8 @@ function MessageEditor({
   onCancel,
   onSend,
 }: {
+  task: RowTask;
+  turn: number;
   initial: string;
   initialImages: AgentImage[];
   /** Measured width of the bubble being replaced, so editing starts in place without jumping. */
@@ -426,23 +509,28 @@ function MessageEditor({
   /** Turns follow it (they are dropped on send). */
   later: boolean;
   onCancel: () => void;
-  onSend: (text: string, images: AgentImage[]) => Promise<void>;
+  onSend: (text: string, images: AgentImage[], files: string[]) => Promise<void>;
 }) {
-  const tx = useTx();
-  const [text, setText] = useState(initial);
-  const [images, setImages] = useState(initialImages);
+  const project = useProject((s) => s.project);
+  const fullTask = useAgents((s) => s.tasks.get(task.id));
+  const agentCommands = useAgentCommands(task.provider, task.id, fullTask?.commands ?? NO_COMMANDS);
+  const editKey = `edit:${task.id}:${turn}`;
+  const draft = useAgents((s) => s.composers.get(editKey));
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const pending = useRef(false);
   const cardRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [initialSnapshot] = useState(() => ({
+    text: initial,
+    files: mentionFilesOf(initial, task.cwd),
+    images: initialImages,
+  }));
+
   useLayoutEffect(() => {
-    const box = textareaRef.current;
-    if (!box) return;
-    // Avoid native autoFocus scroll jumps; only nudge if the expanded footer sits past the bottom edge.
-    box.focus({ preventScroll: true });
-    box.setSelectionRange(box.value.length, box.value.length);
+    updateComposer(editKey, initialSnapshot);
     const card = cardRef.current;
+    // Focus without native autoFocus scroll jumps; only nudge if the expanded footer sits past the bottom edge.
+    card?.querySelector<HTMLElement>(".cm-content")?.focus({ preventScroll: true });
     const scroller = card?.closest(`.${styles.stream}`);
     if (card && scroller instanceof HTMLElement) {
       const view = scroller.getBoundingClientRect();
@@ -452,14 +540,19 @@ function MessageEditor({
         if (nudge > 0) scroller.scrollTop += nudge;
       }
     }
-  }, []);
+    return () => removeComposerDraft(editKey);
+  }, [editKey, initialSnapshot]);
+
+  const canSubmit = !!draft && canSend(draft);
   const send = async () => {
-    if ((!text.trim() && images.length === 0) || pending.current) return;
+    const current = composerDraft(editKey);
+    if (!canSend(current) || pending.current) return;
+    const prompt = toPrompt(current);
     pending.current = true;
     setSending(true);
     setError(null);
     try {
-      await onSend(text.trim(), images);
+      await onSend(prompt.text, prompt.images, prompt.files);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       notifications().notify({
@@ -476,54 +569,41 @@ function MessageEditor({
   return (
     <>
       <div ref={cardRef} className={styles.editCard} style={cardStyle}>
-        <div className={styles.editField}>
-          <div className={styles.editMirror} aria-hidden="true">
-            {text.endsWith("\n") ? `${text}\u200b` : text || "\u200b"}
-          </div>
-          <textarea
-            ref={textareaRef}
-            className={styles.editMessage}
-            value={text}
-            rows={1}
-            readOnly={sending}
-            aria-label={tx("Message")}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={(e) => {
-              if (isImeKey(e.nativeEvent)) return;
-              if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-                if (!pending.current) onCancel();
-              } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                void send();
-              }
-            }}
-          />
-        </div>
-        {images.length > 0 && (
-          <div className={styles.editImages}>
-            <ImageStrip
-              images={images}
-              onRemove={sending ? undefined : (i) => setImages(images.filter((_, j) => j !== i))}
-            />
-          </div>
-        )}
-        <div className={styles.editFooter}>
-          <span className={styles.editHint} aria-hidden="true">
-            <kbd>{isMacHost() ? "⌘" : "Ctrl"}</kbd>
-            <kbd>↵</kbd>
-          </span>
-          <span className={styles.editButtons}>
-            <IconButton icon="close" title="Cancel" disabled={sending} onClick={onCancel} />
-            <SubmitButton
-              label="Send"
-              pending={sending}
-              disabled={(!text.trim() && images.length === 0) || sending}
-              onClick={() => void send()}
-            />
-          </span>
-        </div>
+        <Composer
+          id={editKey}
+          placeholder="Edit message"
+          root={task.cwd}
+          projectRoot={fullTask?.projectRoot ?? project?.root ?? task.cwd}
+          commands={agentCommands}
+          history={[]}
+          config={[]}
+          sendWithOverride="modEnter"
+          hideContextSuggestion
+          hideStash
+          readOnly={sending}
+          disabled={!canSubmit || sending}
+          onSubmit={() => void send()}
+          onEscape={() => {
+            if (!pending.current) onCancel();
+          }}
+          toolbar={
+            <span className={styles.editHint} aria-hidden="true">
+              <kbd>{isMacHost() ? "⌘" : "Ctrl"}</kbd>
+              <kbd>↵</kbd>
+            </span>
+          }
+          actions={
+            <span className={styles.editButtons}>
+              <IconButton icon="close" title="Cancel" disabled={sending} onClick={onCancel} />
+              <SubmitButton
+                label="Send"
+                pending={sending}
+                disabled={!canSubmit || sending}
+                onClick={() => void send()}
+              />
+            </span>
+          }
+        />
       </div>
       {error && (
         <div className={clsx(styles.error, styles.editError)} role="alert">

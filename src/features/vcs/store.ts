@@ -10,12 +10,22 @@
  */
 import { onWorkflowSettingsChange, workflowSettings } from "@/platform/workflowSettings";
 import { create } from "zustand";
-import type { Branch, BranchInfo, FileStatus, Stash, TrackedTip, UnfetchedBranch } from "@/bindings";
+import type { Branch, BranchInfo, FileStatus, Stash, TrackedTip, UnfetchedBranch, VcsKind } from "@/bindings";
 import { call, commands, isTauri, onIdeEvent } from "@/platform/ipc";
 import { setContext } from "@/platform/context";
+import { setOtherVcsRoots } from "@/platform/gitEnabled";
 import { useProject } from "@/platform/project";
 import { setFileDecorations } from "@/workbench/contributions";
-import { effectiveKind, repoLabel, rootOf, statusDecorations, stripSlash } from "./model";
+import { renamedFromPath } from "./changes";
+import { effectiveKind, repoLabel, rootOf, setIndexless, statusDecorations, stripSlash } from "./model";
+
+/** Keep consumers of the ref list idle while fresh IPC results describe the same branches. */
+export function sameBranches(previous: Branch[] | undefined, branches: Branch[]): boolean {
+  return (
+    previous === branches ||
+    (previous?.length === branches.length && JSON.stringify(previous) === JSON.stringify(branches))
+  );
+}
 
 export interface RepoHead {
   head: string | null;
@@ -44,6 +54,8 @@ export interface VcsState {
   operations: Record<string, string>;
   /** Root → its current branch (`head` null when detached) and HEAD commit. */
   heads: Record<string, RepoHead>;
+  /** Root → the version control system holding it (Git unless a non-Git backend found it). */
+  kinds: Record<string, VcsKind>;
   /** The selected repository's root (branch widget, log, push…). */
   repo: string | null;
   status: FileStatus[];
@@ -62,6 +74,8 @@ export interface VcsState {
   stashesLoaded: boolean;
   /** Bumped after each refresh; gutters re-query hunks when it changes. */
   version: number;
+  /** Git metadata changed, or the user requested fresh Log refs. */
+  refsVersion: number;
   loading: boolean;
   error: string | null;
   /** A network operation (fetch / pull / push) is running. */
@@ -78,6 +92,7 @@ const initial: VcsState = {
   branchRoots: {},
   operations: {},
   heads: {},
+  kinds: {},
   repo: null,
   status: [],
   resolvedConflicts: new Set(),
@@ -90,6 +105,7 @@ const initial: VcsState = {
   stashes: [],
   stashesLoaded: false,
   version: 0,
+  refsVersion: 0,
   loading: false,
   error: null,
   remoteBusy: null,
@@ -97,9 +113,74 @@ const initial: VcsState = {
 
 export const useVcs = create<VcsState>(() => ({ ...initial }));
 
+// A file of another system's working copy has no index (its added files show as added).
+setIndexless((path) => {
+  const { roots, kinds } = useVcs.getState();
+  const root = rootOf(path, roots);
+  return !!root && (kinds[root] ?? "git") !== "git";
+});
+
 /** Root of the selected repository; `null` = the project's primary one. */
 export function currentRepo(): string | null {
   return useVcs.getState().repo;
+}
+
+/**
+ * Hook: the version control system of `root`, or of the selected repository (the `vcsKind`
+ * context key). Actions of the selected repository go by it; actions over every repository
+ * (Stash, Worktrees) by the `vcsAnyGit` key.
+ */
+export function useVcsKind(root?: string | null): VcsKind {
+  return useVcs((s) => kindOf(s, root ?? s.repo ?? s.roots[0]));
+}
+
+/** Hook: the project has a Git repository (or no repository yet): Stash and Worktrees apply. */
+export function useAnyGit(): boolean {
+  return useVcs((s) => !s.roots.length || s.roots.some((root) => kindOf(s, root) === "git"));
+}
+
+/** The version control system of `root`, or of the selected repository. */
+export function vcsKindOf(root?: string | null): VcsKind {
+  const s = useVcs.getState();
+  return kindOf(s, root ?? s.repo ?? s.roots[0]);
+}
+
+/**
+ * `repo` when it is a root of `kind`, else the project's first root of that kind (else `repo`):
+ * Git's dialogs start on a Git repository and Subversion's on a working copy, whichever root
+ * is selected, as their repository pickers list only roots of their own system.
+ */
+export function rootOfKind(repo: string | null, kind: VcsKind = "git"): string | null {
+  if (vcsKindOf(repo) === kind) return repo;
+  return useVcs.getState().roots.find((root) => vcsKindOf(root) === kind) ?? repo;
+}
+
+/** The Annotate item for `path`: blame is Git's word, other systems annotate. */
+export function annotateLabel(path: string | null | undefined): string {
+  return vcsKindOf(path ? repoOf(path) : null) === "git" ? "Annotate with Git Blame" : "Annotate";
+}
+
+/** Keeps [`setOtherVcsRoots`] in step with the project's roots (Enable Git integration leaves them). */
+export function trackOtherVcsRoots(): () => void {
+  const sync = (s: VcsState) => {
+    const kinds = new Set(s.roots.map((root) => kindOf(s, root)));
+    const [only] = kinds;
+    const menu = kinds.size > 1 ? "vcs" : only === "subversion" ? "svn" : only === "perforce" ? "vcs" : "git";
+    setOtherVcsRoots(
+      [...kinds].some((kind) => kind !== "git"),
+      menu,
+    );
+  };
+  sync(useVcs.getState());
+  const off = useVcs.subscribe(sync);
+  return () => {
+    off();
+    setOtherVcsRoots(false);
+  };
+}
+
+function kindOf(s: Pick<VcsState, "kinds">, root: string | null | undefined): VcsKind {
+  return (root && s.kinds[root]) || "git";
 }
 
 /** Root of the selected repository, which its log's and diffs' repository-relative paths are relative to. */
@@ -175,6 +256,7 @@ export function localChangesMayBeAside(): boolean {
 export function selectRepo(root: string): Promise<void> {
   if (useVcs.getState().repo === root) return Promise.resolve();
   useVcs.setState({ repo: root, branches: [], branchesLoaded: false, stashes: [], stashesLoaded: false });
+  setContext("vcsKind", kindOf(useVcs.getState(), root));
   return refreshNow();
 }
 
@@ -197,6 +279,7 @@ let projectGeneration = 0;
 let timer: ReturnType<typeof setTimeout> | undefined;
 /** A full refresh is queued; it answers for every path an incremental one would. */
 let pendingFull = false;
+let pendingRefs = false;
 /** Paths of watcher batches waiting for an incremental refresh. */
 const pendingPaths = new Set<string>();
 /** Above this many paths one full read is cheaper than a pathspec that big. */
@@ -217,9 +300,10 @@ export function onConflictsCleared(fn: (files: FileStatus[]) => void) {
   conflictsClearedListener = fn;
 }
 
-export function scheduleRefresh(delay = 200) {
+export function scheduleRefresh(delay = 200, checkRefs = true) {
   if (!useVcs.getState().available) return;
   pendingFull = true;
+  pendingRefs ||= checkRefs;
   pendingPaths.clear();
   clearTimeout(timer);
   timer = setTimeout(() => void runScheduled(), delay);
@@ -240,7 +324,7 @@ export function schedulePathsRefresh(paths: readonly string[], delay = 250) {
 async function runScheduled(): Promise<void> {
   const full = pendingFull;
   pendingFull = false;
-  if (full || pendingPaths.size === 0) return refreshNow();
+  if (full || pendingPaths.size === 0) return refreshStatus(pendingRefs);
   const paths = [...pendingPaths];
   pendingPaths.clear();
   return refreshPathsNow(paths);
@@ -252,7 +336,12 @@ async function runScheduled(): Promise<void> {
  * that await it read the state their operation produced.
  */
 export function refreshNow(): Promise<void> {
+  return refreshStatus(true);
+}
+
+function refreshStatus(checkRefs: boolean): Promise<void> {
   if (!useVcs.getState().available) return Promise.resolve();
+  pendingRefs ||= checkRefs;
   if (inflight) {
     // A full refresh answers for every path: queue it as one, drained after the running read, so a
     // pending batch of paths cannot swallow it (and the caller still reads the state it produced).
@@ -264,13 +353,19 @@ export function refreshNow(): Promise<void> {
     return followUp;
   }
   const generation = projectGeneration;
+  const refreshRefs = pendingRefs;
+  pendingRefs = false;
   inflight = (async () => {
     useVcs.setState({ loading: true });
     try {
       const s = useVcs.getState();
+      // Git's branches are local refs. Another system's lines are on its server: they are read
+      // when the branches popup opens (`loadBranches`), never in a background refresh, so an
+      // offline server or a login prompt cannot hold up the Changes view.
+      const remoteLines = kindOf(s, s.repo ?? s.roots[0]) !== "git";
       const scoped = Promise.all([
         call(commands.vcsBranchInfo(s.repo)),
-        s.branchesLoaded ? call(commands.vcsBranches(s.repo)) : Promise.resolve(s.branches),
+        s.branchesLoaded && !remoteLines ? call(commands.vcsBranches(s.repo)) : Promise.resolve(s.branches),
         s.stashesLoaded ? call(commands.vcsStashes(s.repo)) : Promise.resolve(s.stashes),
       ]).then(
         (values) => ({ values }),
@@ -288,6 +383,9 @@ export function refreshNow(): Promise<void> {
       if (!vcsRoots.length) {
         useVcs.setState({ ...initial, root: s.root, version: s.version });
         setContext("vcsAvailable", false);
+        setContext("vcsKind", "git");
+        setContext("vcsAnyGit", true);
+        setContext("vcsAnySvn", false);
         setContext("vcsShallowRepositories", "");
         setContext("vcsLfsRepositories", false);
         setContext("vcsUninitializedSubmodules", false);
@@ -367,14 +465,29 @@ export function refreshNow(): Promise<void> {
       const resolvedConflicts = new Set(activeRoots.flatMap((r) => r.resolvedConflicts ?? []));
       const branchRoots = Object.fromEntries(activeRoots.map((r) => [r.root, r.branchRoot]));
       const sameBranchRoots = sameRoots && roots.every((root) => branchRoots[root] === s.branchRoots[root]);
+      const kinds = Object.fromEntries(vcsRoots.map((r) => [r.root, r.kind]));
       useVcs.setState({
         unavailableRoots: nextUnavailable,
         operations,
         heads,
+        kinds:
+          Object.keys(s.kinds).length === vcsRoots.length && vcsRoots.every((r) => s.kinds[r.root] === r.kind)
+            ? s.kinds
+            : kinds,
         resolvedConflicts,
         branchRoots: sameBranchRoots ? s.branchRoots : branchRoots,
       });
       if (repo !== s.repo || !sameRoots) useVcs.setState({ roots: sameRoots ? s.roots : roots, repo });
+      // The root selected now: another may have been selected while this refresh ran.
+      setContext("vcsKind", kindOf({ kinds }, useVcs.getState().repo ?? repo));
+      setContext(
+        "vcsAnyGit",
+        vcsRoots.some((r) => r.kind === "git"),
+      );
+      setContext(
+        "vcsAnySvn",
+        activeRoots.some((r) => r.kind === "subversion"),
+      );
       setContext(
         "vcsLfsRepositories",
         activeRoots.some((r) => r.lfs),
@@ -391,7 +504,11 @@ export function refreshNow(): Promise<void> {
           .join("\n"),
       );
       applyStatus(status.files, branch, s.repo ?? roots[0] ?? null);
-      useVcs.setState({ branches, stashes, error: null });
+      useVcs.setState({
+        branches: sameBranches(s.branches, branches) ? s.branches : branches,
+        stashes,
+        error: null,
+      });
       // Branch info and branches above are of another repository: load the selected one's.
       if (repo !== shown || (s.repo && repo !== s.repo)) {
         useVcs.setState({ branchesLoaded: false, stashesLoaded: false });
@@ -403,7 +520,11 @@ export function refreshNow(): Promise<void> {
       }
     } finally {
       if (generation === projectGeneration) {
-        useVcs.setState((st) => ({ loading: false, version: st.version + 1 }));
+        useVcs.setState((st) => ({
+          loading: false,
+          version: st.version + 1,
+          refsVersion: refreshRefs ? st.refsVersion + 1 : st.refsVersion,
+        }));
       }
       inflight = null;
     }
@@ -425,7 +546,7 @@ export function refreshPathsNow(paths: readonly string[]): Promise<void> {
     paths.length > PATH_BATCH_LIMIT ||
     state.unavailableRoots.length > 0
   ) {
-    return refreshNow();
+    return refreshStatus(false);
   }
   if (inflight) {
     // Coalesce with the running refresh: the queued run drains every path that arrived meanwhile,
@@ -453,7 +574,7 @@ export function refreshPathsNow(paths: readonly string[]): Promise<void> {
   })();
   const done = run.then((ok) => {
     inflight = null;
-    return ok || generation !== projectGeneration ? undefined : refreshNow();
+    return ok || generation !== projectGeneration ? undefined : refreshStatus(false);
   });
   inflight = done;
   return done;
@@ -499,13 +620,7 @@ export function pairsRenames(
 ): boolean {
   if (fresh.some((f) => f.renamedFrom)) return true;
   const inBatch = coveredBy(changed);
-  const renamedFrom = (f: FileStatus) => {
-    const path = stripSlash(f.path);
-    return f.renamedFrom && path.endsWith(f.relPath)
-      ? path.slice(0, path.length - f.relPath.length) + f.renamedFrom
-      : "";
-  };
-  if (base.some((f) => f.renamedFrom && (inBatch(f.path) || inBatch(renamedFrom(f))))) return true;
+  if (base.some((f) => f.renamedFrom && (inBatch(f.path) || inBatch(renamedFromPath(f) ?? "")))) return true;
   // An addition and a deletion on either side of the batch may now pair up into a rename.
   const outside = base.filter((f) => !inBatch(f.path));
   const has = (list: readonly FileStatus[], kind: "added" | "deleted") =>
@@ -530,14 +645,38 @@ export function applyStatus(
   }
 }
 
-export async function loadBranches(): Promise<Branch[]> {
+/**
+ * The lines of development of working copies of other systems (Subversion), as last read: they
+ * are on the server, so lists refreshed with the status (the log's filters, the branch popup's
+ * repositories) reuse them instead of asking the server, and its login, again. Read anew when
+ * the user opens a branch list ([`loadBranches`]).
+ */
+export const otherSystemLines = new Map<string, Promise<Branch[]>>();
+
+/** Shares a branch lookup across background refreshes, including while it waits for authentication. */
+export function branchLines(repo: string | null, refresh = false): Promise<Branch[]> {
+  if (!repo || vcsKindOf(repo) === "git") return call(commands.vcsBranches(repo));
+  const cached = otherSystemLines.get(repo);
+  if (!refresh && cached) return cached;
+  const request = call(commands.vcsBranches(repo));
+  otherSystemLines.set(
+    repo,
+    request.catch(() => []),
+  );
+  return request;
+}
+
+export async function loadBranches(refresh = true): Promise<Branch[]> {
   const { roots, unavailableRoots } = useVcs.getState();
   if (roots.length === 0 && unavailableRoots.length > 0) return [];
   const gen = projectGeneration;
   const repo = currentRepo();
-  const branches = await call(commands.vcsBranches(repo));
+  const branches = await branchLines(repo, refresh);
   if (gen === projectGeneration && repo === currentRepo() && useVcs.getState().roots.length > 0) {
-    useVcs.setState({ branches, branchesLoaded: true });
+    useVcs.setState((s) => ({
+      branches: sameBranches(s.branches, branches) ? s.branches : branches,
+      branchesLoaded: true,
+    }));
   }
   return branches;
 }
@@ -558,6 +697,18 @@ export function statusOf(path: string): FileStatus | undefined {
   return useVcs.getState().byPath.get(stripSlash(path));
 }
 
+/** Whether the workspace's status says the path has no committed history. */
+export function hasNoCommits(status: FileStatus | undefined): boolean {
+  return (
+    status?.staged === "added" ||
+    // Subversion schedules an addition in the working copy (no staging area).
+    status?.unstaged === "added" ||
+    status?.unstaged === "untracked" ||
+    status?.unstaged === "ignored" ||
+    status?.staged === "ignored"
+  );
+}
+
 /** Repositories found below a project that is not itself under git (scanned in the background). */
 export async function discoverRoots() {
   if (!useVcs.getState().root || !isTauri()) return;
@@ -567,6 +718,24 @@ export async function discoverRoots() {
   useVcs.setState({ available: true });
   setContext("vcsAvailable", true);
   void refreshNow();
+}
+
+export const useSvnPanelRefresh = create<{ incomingVersion: number; wcInfoVersion: number }>(() => ({
+  incomingVersion: 0,
+  wcInfoVersion: 0,
+}));
+
+/** Signals Subversion panels (Incoming & Working Copies) to reload after Update / Switch. */
+export function notifySvnProjectUpdated() {
+  useSvnPanelRefresh.setState((s) => ({
+    incomingVersion: s.incomingVersion + 1,
+    wcInfoVersion: s.wcInfoVersion + 1,
+  }));
+}
+
+/** Signals the Subversion Working Copies Information tab to reload metadata. */
+export function notifySvnWorkingCopiesChanged() {
+  useSvnPanelRefresh.setState((s) => ({ wcInfoVersion: s.wcInfoVersion + 1 }));
 }
 
 /** Tracks the open project and backend events. Returns a disposer. */
@@ -583,10 +752,14 @@ export function installVcsStore(): () => void {
     const root = project?.root ?? null;
     if (useVcs.getState().root === root && useVcs.getState().available === available) return;
     projectGeneration++;
+    pendingRefs = false;
     clearTimeout(timer);
     pendingPaths.clear();
     useVcs.setState({ ...initial, available, root, version: useVcs.getState().version + 1 });
     setContext("vcsAvailable", available);
+    setContext("vcsKind", "git");
+    setContext("vcsAnyGit", true);
+    setContext("vcsAnySvn", false);
     setContext("vcsShallowRepositories", "");
     setContext("vcsLfsRepositories", false);
     setContext("vcsUninitializedSubmodules", false);
@@ -607,7 +780,7 @@ export function installVcsStore(): () => void {
   const offFs = onIdeEvent("fsChanged", (e) => {
     // Ignore-rule changes re-filter every path: only a full status answers for them.
     if (e.ignoreRules?.length) {
-      scheduleRefresh(250);
+      scheduleRefresh(250, false);
       return;
     }
     const changed = [...e.created, ...e.modified, ...e.removed].filter((p) => !/(^|[/\\])\.git([/\\]|$)/.test(p));

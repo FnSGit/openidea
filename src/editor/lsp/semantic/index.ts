@@ -16,12 +16,14 @@ import { syntaxTree } from "@codemirror/language";
 import type { Tree } from "@lezer/common";
 import { Prec, StateEffect, StateField, type EditorState, type Extension, type Text } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, type DecorationSet, type ViewUpdate } from "@codemirror/view";
+import type { EditorDocContext } from "@/editor/api";
 import { commands, type SemanticTokens } from "@/platform/ipc";
 import { editorPrefs } from "@/platform/editorSettings";
 import { debounce, docOf, isUnavailable, lspRequest } from "../lsp";
-import { featureBackoff, onLspRefresh } from "../availability";
+import { featureBackoff, onLspRefresh, onServerSettled } from "../availability";
 import { languageSemantics, type SemanticRange } from "./languages";
 import { previewHighlights } from "@/editor/core/cm/renderLineContent";
+import { highlightingLevelOf, setHighlightingLevel } from "@/editor/core/cm/localAppearance";
 
 // Language folders register their semantics by importing this module; lookups
 // elsewhere go through the re-exported `languageSemantics`.
@@ -34,6 +36,8 @@ import "./go";
 import "./java";
 import "./javascript";
 import "./cpp";
+import "./razor";
+import "./csharp";
 
 const semanticBackoff = featureBackoff();
 
@@ -59,6 +63,13 @@ const TYPE_CLASS: Record<string, string> = {
   record: "type",
   recordComponent: "property",
   attribute: "annotation",
+  // Roslyn extensions
+  recordClass: "type",
+  recordStruct: "type",
+  delegate: "type",
+  extensionMethod: "function",
+  field: "property",
+  constant: "constant",
   enumMember: "constant",
   property: "property",
   parameter: "parameter",
@@ -102,6 +113,9 @@ export function rainbowIndex(name: string): number {
 /** Locals and parameters only: no fields, statics, constants, library or `self` names. */
 const RAINBOW_TYPES = new Set(["variable", "parameter"]);
 const NOT_LOCAL = new Set(["static", "constant", "defaultLibrary", "global", "classScope", "fileScope"]);
+
+/** A name being typed parses as a zero-width recovery node, and a mark decoration may not be empty. */
+const nonEmpty = (r: { from: number; to: number }) => r.from < r.to;
 
 function rangeCoverage(ranges: Array<{ from: number; to: number }>) {
   ranges.sort((a, b) => a.from - b.from || a.to - b.to);
@@ -191,7 +205,7 @@ export function semanticRanges(
     );
   }
   out.push(...syntax);
-  return out.sort((a, b) => a.from - b.from || a.to - b.to);
+  return out.filter(nonEmpty).sort((a, b) => a.from - b.from || a.to - b.to);
 }
 
 const markCache = new Map<string, Decoration>();
@@ -222,7 +236,9 @@ const semanticPlugin = ViewPlugin.fromClass(
   class {
     private refresh = debounce(() => void this.run(), 600);
     private offReady: () => void;
+    private offSettled: () => void;
     private rainbow = editorPrefs().semanticHighlighting;
+    private dimInactive = editorPrefs().dimInactiveCode;
     private docstringFormat = editorPrefs().docstringFormat;
     /** Last answer, re-decorated without a request when Semantic highlighting is toggled. */
     private last: { doc: Text; tokens: SemanticTokens | null } | null = null;
@@ -233,6 +249,11 @@ const semanticPlugin = ViewPlugin.fromClass(
         if (!this.destroyed) this.decorate(this.view.state.doc, null);
       });
       this.offReady = onLspRefresh("semanticTokens", () => this.refresh());
+      // A server whose request timed out while it was loading the project
+      // (`csharp-ls: textDocument/semanticTokens/full timed out`) sends no
+      // `workspace/semanticTokens/refresh` when the load ends; ask once its
+      // long busy spell settles, like the other background features do.
+      this.offSettled = onServerSettled(() => this.refresh());
       // Requests semantic tokens while the view opens.
       // Later refreshes still use the debounced `refresh`.
       void this.run();
@@ -248,9 +269,23 @@ const semanticPlugin = ViewPlugin.fromClass(
         });
       }
       const rainbow = editorPrefs().semanticHighlighting;
+      const dimInactive = editorPrefs().dimInactiveCode;
       const docstringFormat = editorPrefs().docstringFormat;
-      if (rainbow === this.rainbow && docstringFormat === this.docstringFormat) return;
+      // The None highlighting level takes the semantic colouring out too; coming back
+      // re-decorates from the cached answer without a new request.
+      if (u.transactions.some((tr) => tr.effects.some((e) => e.is(setHighlightingLevel)))) {
+        const last = this.last;
+        queueMicrotask(() => {
+          if (this.destroyed) return;
+          if (last && last.doc === this.view.state.doc) this.decorate(last.doc, last.tokens);
+          else this.refresh();
+        });
+        return;
+      }
+      if (rainbow === this.rainbow && dimInactive === this.dimInactive && docstringFormat === this.docstringFormat)
+        return;
       this.rainbow = rainbow;
+      this.dimInactive = dimInactive;
       this.docstringFormat = docstringFormat;
       const last = this.last;
       // Settings arrive as a compartment reconfiguration; no dispatching inside an update.
@@ -261,6 +296,10 @@ const semanticPlugin = ViewPlugin.fromClass(
       else this.refresh();
     }
     refreshSyntax(doc: Text) {
+      if (highlightingLevelOf(this.view.state) === "none") {
+        this.view.dispatch({ effects: setSemantic.of(Decoration.none) });
+        return;
+      }
       const tree = syntaxTree(this.view.state);
       const semantics = languageSemantics(docOf(this.view)?.language);
       const symbols = semantics?.symbolKinds ? semantics.symbolKinds(tree, doc) : undefined;
@@ -269,7 +308,7 @@ const semanticPlugin = ViewPlugin.fromClass(
         : [];
       const covered = rangeCoverage(syntax);
       const retained: Array<{ from: number; to: number }> = [];
-      const marks = syntax.map((r) => markFor(r.className, r.source).range(r.from, r.to));
+      const marks = syntax.filter(nonEmpty).map((r) => markFor(r.className, r.source).range(r.from, r.to));
       this.view.state.field(semanticField).between(0, doc.length, (from, to, decoration) => {
         if (
           !decoration.spec.languageSyntax &&
@@ -288,13 +327,17 @@ const semanticPlugin = ViewPlugin.fromClass(
           this.rainbow ? (name) => `cm-sem-rainbow-${rainbowIndex(name)}` : undefined,
           symbols ?? new Map(),
         ))
-          if (!covered(r.from, r.to) && !retainedCovered(r.from, r.to))
+          if (nonEmpty(r) && !covered(r.from, r.to) && !retainedCovered(r.from, r.to))
             marks.push(markFor(r.className, r.source).range(r.from, r.to));
       }
       this.view.dispatch({ effects: setSemantic.of(Decoration.set(marks, true)) });
     }
     decorate(doc: Text, tokens: SemanticTokens | null) {
       this.last = { doc, tokens };
+      if (highlightingLevelOf(this.view.state) === "none") {
+        this.view.dispatch({ effects: setSemantic.of(Decoration.none) });
+        return;
+      }
       const ranges = semanticRanges(
         doc,
         tokens ?? { data: [], tokenTypes: [], tokenModifiers: [] },
@@ -330,11 +373,13 @@ const semanticPlugin = ViewPlugin.fromClass(
       this.destroyed = true;
       this.refresh.cancel();
       this.offReady();
+      this.offSettled();
     }
   },
 );
 
-export function semanticExtension(): Extension {
+export function semanticExtension(ctx?: Pick<EditorDocContext, "large">): Extension {
+  if (ctx?.large) return [];
   // Higher-precedence decoration sources create the *inner* DOM nodes, so this
   // must outrank Lezer's highlighter for Color Scheme attributes to win.
   // `Prec.highest`, not `Prec.high`: the

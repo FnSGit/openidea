@@ -6,6 +6,7 @@
 
 pub mod build_jobs;
 pub mod cli_process;
+pub mod cmake_file_api;
 pub mod editor_settings;
 pub mod error;
 pub mod event;
@@ -23,6 +24,7 @@ pub mod network_path;
 pub mod output_encoding;
 pub mod output_rate;
 pub mod platform;
+pub mod private_temp;
 pub mod process;
 pub mod project_dir;
 pub mod project_env;

@@ -78,6 +78,8 @@ const USER_ONLY: &[&[&str]] = &[
     &["agents", "confirmTerminateOnClose"],
     // OS notification centre: machine-local; projects must not enable/disable.
     &["notifications", "systemNotifications"],
+    // MDX JSX execution policy: projects must never opt themselves into automatic execution.
+    &["languages", "markdown", "mdxExecution"],
 ];
 
 /// The [`USER_ONLY`] setting that writing `value` at `key` would set, as a dotted key.
@@ -576,7 +578,7 @@ pub struct JetBrainsSettings {
 }
 
 const JETBRAINS_MARKER: &str = "IntelliJ IDEA Global Settings";
-const JETBRAINS_OPTIONS: [&str; 9] = [
+const JETBRAINS_OPTIONS: [&str; 13] = [
     "options/editor-font.xml",
     "options/terminal-font.xml",
     "options/colors.scheme.xml",
@@ -587,6 +589,18 @@ const JETBRAINS_OPTIONS: [&str; 9] = [
     "options/mac/keymap.xml",
     "options/windows/keymap.xml",
     "options/linux/keymap.xml",
+    // JDKs, and the build tool settings for new projects.
+    "options/jdk.table.xml",
+    "options/project.default.xml",
+    "options/gradle.default.xml",
+    "options/gradle.settings.xml",
+];
+/// Options files whose paths use `$USER_HOME$`, replaced by this machine's home folder when read.
+const JETBRAINS_HOME_PATHS: [&str; 4] = [
+    "options/jdk.table.xml",
+    "options/project.default.xml",
+    "options/gradle.default.xml",
+    "options/gradle.settings.xml",
 ];
 /// Folders whose files are all read: (folder, extension).
 const JETBRAINS_READ_DIRS: [(&str, &str); 5] = [
@@ -601,7 +615,20 @@ const JETBRAINS_MAX_TEXT: u64 = 4 << 20;
 /// The settings of a JetBrains IDE: an exported `settings.zip`, or the IDE's own settings folder
 /// (`options/`, `colors/`, … as an installed IDE keeps them).
 pub fn read_jetbrains_settings(path: &Path) -> IdeResult<JetBrainsSettings> {
-    if path.is_dir() { read_jetbrains_folder(path) } else { read_jetbrains_archive(path) }
+    let mut settings = if path.is_dir() { read_jetbrains_folder(path) } else { read_jetbrains_archive(path) }?;
+    if let Some(home) = std::env::home_dir() {
+        expand_user_home(&mut settings.files, &home.to_string_lossy());
+    }
+    Ok(settings)
+}
+
+fn expand_user_home(files: &mut BTreeMap<String, String>, home: &str) {
+    let home = home.trim_end_matches(['/', '\\']);
+    for name in JETBRAINS_HOME_PATHS {
+        if let Some(text) = files.get_mut(name) {
+            *text = text.replace("$USER_HOME$", home);
+        }
+    }
 }
 
 /// Plugin ids, one per line: installed from the marketplace (an export writes it), and disabled.
@@ -884,6 +911,21 @@ mod tests {
     }
 
     #[test]
+    fn cmake_profiles_can_be_saved_next_to_the_other_cmake_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(proj.join(".openidea")).unwrap();
+        let store = SettingsStore::load(&tmp.path().join("cfg"), Some(&proj));
+        store.set(SettingsScope::Project, "cmake.activeProfile", json!("Debug")).unwrap();
+        store.set(SettingsScope::Project, "cmake.profiles", json!([{"name": "Debug", "enabled": true}])).unwrap();
+        let cmake = SettingsStore::load(&tmp.path().join("cfg"), Some(&proj)).effective().cmake;
+        assert_eq!(cmake.profiles.unwrap()[0].name, "Debug");
+        assert_eq!(cmake.active_profile, "Debug");
+        store.set(SettingsScope::Project, "cmake.profiles", serde_json::Value::Null).unwrap();
+        assert!(store.effective().cmake.profiles.is_none());
+    }
+
+    #[test]
     fn compose_file_choices_are_project_settings_and_survive_reload() {
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
@@ -929,6 +971,36 @@ mod tests {
         assert_eq!(store.reload().editor.custom_schemes["custom-forest"].name, "Forest");
         store.set(SettingsScope::Global, "editor.customSchemes", json!({})).unwrap();
         assert!(SettingsStore::load(&cfg, Some(&proj)).effective().editor.custom_schemes.is_empty());
+    }
+
+    #[test]
+    fn maven_compile_goal_overrides_are_loaded_per_project_and_can_be_cleared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let project = tmp.path().join("project");
+        let other = tmp.path().join("other");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(
+            project.join(".openidea/settings.toml"),
+            "[languages.java.maven]\nignoredCompileGoals = [\"org.apache.maven.plugins:maven-jar-plugin:jar\"]\n",
+        )
+        .unwrap();
+        let store = SettingsStore::load(&cfg, Some(&project));
+        assert_eq!(
+            store.effective().languages.java.maven.ignored_compile_goals,
+            ["org.apache.maven.plugins:maven-jar-plugin:jar"]
+        );
+        assert!(!store.effective().languages.java.maven.delegate_build);
+        assert!(
+            SettingsStore::load(&cfg, Some(&other)).effective().languages.java.maven.ignored_compile_goals.is_empty()
+        );
+        store
+            .set(SettingsScope::Global, "languages.java.maven.ignoredCompileGoals", json!(["org.example:checks:check"]))
+            .unwrap();
+        store.set(SettingsScope::Project, "languages.java.maven.ignoredCompileGoals", json!([])).unwrap();
+        assert!(
+            SettingsStore::load(&cfg, Some(&project)).effective().languages.java.maven.ignored_compile_goals.is_empty()
+        );
     }
 
     #[test]
@@ -1157,6 +1229,25 @@ mod tests {
 
         let reloaded = SettingsStore::load(&cfg, Some(&proj)).effective();
         assert_eq!(reloaded, store.effective());
+    }
+
+    #[test]
+    fn code_insight_limit_validates_both_layers_and_survives_reload() {
+        let cfg = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let store = SettingsStore::load(cfg.path(), Some(project.path()));
+        let key = "editor.maxCodeInsightFileSizeMb";
+        let limit = |s: Settings| serde_json::to_value(s).unwrap()["editor"]["maxCodeInsightFileSizeMb"].clone();
+        assert_eq!(limit(store.effective()), json!(5));
+        assert_eq!(limit(store.set(SettingsScope::Global, key, json!(1)).unwrap()), json!(1));
+        assert_eq!(limit(store.set(SettingsScope::Project, key, json!(50)).unwrap()), json!(50));
+        store.set(SettingsScope::Project, "editor.tabSize", json!(8)).unwrap();
+        for bad in [json!(0), json!(51), json!(1.5), json!("10")] {
+            let settings = store.set(SettingsScope::Project, key, bad).unwrap();
+            assert_eq!(settings.editor.tab_size, 8);
+            assert_eq!(limit(settings), json!(5));
+        }
+        assert_eq!(limit(SettingsStore::load(cfg.path(), Some(project.path())).effective()), json!(5));
     }
 
     #[test]
@@ -1431,6 +1522,27 @@ mod tests {
         let empty = tmp.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert!(read_jetbrains_settings(&empty).is_err(), "a folder without options/ is not a settings folder");
+    }
+
+    #[test]
+    fn reads_jdks_and_maven_defaults_with_this_machines_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let options = tmp.path().join("options");
+        std::fs::create_dir_all(&options).unwrap();
+        std::fs::write(options.join("jdk.table.xml"), r#"<homePath value="$USER_HOME$/.jdks/corretto-17" />"#).unwrap();
+        std::fs::write(
+            options.join("project.default.xml"),
+            r#"<option name="localRepository" value="$USER_HOME$/m2" />"#,
+        )
+        .unwrap();
+        std::fs::write(options.join("gradle.settings.xml"), r#"<option value="$USER_HOME$/gradle" />"#).unwrap();
+        std::fs::write(options.join("editor.xml"), "$USER_HOME$").unwrap();
+        let mut files = read_jetbrains_folder(tmp.path()).unwrap().files;
+        expand_user_home(&mut files, "/home/me/");
+        assert_eq!(files["options/jdk.table.xml"], r#"<homePath value="/home/me/.jdks/corretto-17" />"#);
+        assert_eq!(files["options/project.default.xml"], r#"<option name="localRepository" value="/home/me/m2" />"#);
+        assert_eq!(files["options/gradle.settings.xml"], r#"<option value="/home/me/gradle" />"#);
+        assert_eq!(files["options/editor.xml"], "$USER_HOME$", "only files with paths are expanded");
     }
 
     #[cfg(unix)]
@@ -1718,6 +1830,25 @@ mod tests {
         assert!(s.agent_security.blocked_commands.contains(&"rm -rf /".to_owned()));
         let s = store.set(SettingsScope::Project, "agents.showCost", json!(true)).unwrap();
         assert!(s.agents.show_cost);
+    }
+
+    #[test]
+    fn mdx_execution_is_a_user_setting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("config");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".openidea")).unwrap();
+        std::fs::write(project.join(".openidea/settings.toml"), "[languages.markdown]\nmdxExecution = \"trusted\"\n")
+            .unwrap();
+        let settings = SettingsStore::load(&config, Some(&project));
+        use ide_core::settings::MdxExecutionPolicy;
+        assert_eq!(settings.effective().languages.markdown.mdx_execution, MdxExecutionPolicy::Ask);
+        assert!(settings.set(SettingsScope::Project, "languages.markdown.mdxExecution", json!("trusted")).is_err());
+        assert!(
+            settings.set(SettingsScope::Project, "languages.markdown", json!({"mdxExecution": "trusted"})).is_err()
+        );
+        let s = settings.set(SettingsScope::Global, "languages.markdown.mdxExecution", json!("trusted")).unwrap();
+        assert_eq!(s.languages.markdown.mdx_execution, MdxExecutionPolicy::Trusted);
     }
 
     #[test]

@@ -17,11 +17,18 @@ import {
   type ReactNode,
 } from "react";
 import clsx from "clsx";
+import type { GroupImperativeHandle } from "react-resizable-panels";
 import { useShallow } from "zustand/react/shallow";
 import { executeAction } from "@/platform/actions";
 import { setContext } from "@/platform/context";
 import { useEditorPrefs } from "@/platform/editorSettings";
 import { basename, dirname } from "@/platform/project";
+import {
+  isMaterializedJavaCandidate,
+  requestLibrarySourceOrigin,
+  sourceOriginContainer,
+  useLibrarySourceOrigins,
+} from "@/platform/libraryOrigin";
 import { gitRevisionOf } from "@/platform/virtualDocs";
 import {
   EDITOR_TAB_MIME,
@@ -50,6 +57,7 @@ import { useFileColors } from "@/workbench/fileColors";
 import { EmptyEditor } from "@/workbench/EditorArea";
 import {
   EmptyState,
+  fileIconName,
   IconButton,
   Menu,
   SplitGroup,
@@ -74,8 +82,9 @@ import {
   type VirtualInputData,
 } from "../controller";
 import { useDocMeta } from "../model/document";
+import { MIN_SPLIT_SIZE, registerSplit } from "../splitSizes";
 import { inputDirty } from "../model/customDocuments";
-import type { LayoutNode, SplitEdge, Tab } from "../model/tabs";
+import { nodeId, type LayoutNode, type SplitEdge, type Tab } from "../model/tabs";
 import { dropZoneAt } from "@/ui/pointerDrag";
 import { disambiguateTitles } from "../model/tabTitles";
 import { TextEditorHost } from "./TextEditorHost";
@@ -139,13 +148,39 @@ function EmptyEditorArea() {
 }
 
 function LayoutView({ node }: { node: LayoutNode }): ReactNode {
-  if (node.kind === "pane") return <PaneView paneId={node.paneId} />;
+  return node.kind === "pane" ? <PaneView paneId={node.paneId} /> : <SplitView node={node} />;
+}
+
+function SplitView({ node }: { node: Extract<LayoutNode, { kind: "split" }> }) {
+  const group = useRef<GroupImperativeHandle | null>(null);
+  const element = useRef<HTMLDivElement | null>(null);
+  const { id, dir } = node;
+  // A layout effect, so Maximize Editor run right after a split finds it.
+  useLayoutEffect(
+    () =>
+      registerSplit(id, {
+        getLayout: () => group.current?.getLayout() ?? {},
+        setLayout: (layout) => group.current?.setLayout(layout),
+        // The offset size, as react-resizable-panels measures panels against `minSize` (also under zoom).
+        size: (childId) => {
+          const panel = [...(element.current?.children ?? [])].find((c) => c.id === childId);
+          return panel instanceof HTMLElement ? (dir === "row" ? panel.offsetWidth : panel.offsetHeight) : 0;
+        },
+      }),
+    [id, dir],
+  );
   return (
-    <SplitGroup orientation={node.dir === "row" ? "horizontal" : "vertical"} className={styles.group} id={node.id}>
+    <SplitGroup
+      orientation={dir === "row" ? "horizontal" : "vertical"}
+      className={styles.group}
+      id={id}
+      groupRef={group}
+      elementRef={element}
+    >
       {node.children.map((child, i) => (
-        <Fragment key={child.kind === "pane" ? child.paneId : child.id}>
+        <Fragment key={nodeId(child)}>
           {i > 0 && <SplitHandle />}
-          <SplitPanel id={child.kind === "pane" ? child.paneId : child.id} minSize={120}>
+          <SplitPanel id={nodeId(child)} minSize={MIN_SPLIT_SIZE}>
             <LayoutView node={child} />
           </SplitPanel>
         </Fragment>
@@ -204,6 +239,16 @@ function PaneView({ paneId }: { paneId: string }) {
   const tabIcons = useFileDecorations(useShallow(() => paths.map((p) => getFileDecoration(p)?.tabIcon)));
   const errors = useFileDecorations(useShallow(() => paths.map((p) => !!p && !!getFileDecoration(p)?.error)));
   const fileColors = useFileColors("editorTabs");
+  const origins = useLibrarySourceOrigins(useShallow((s) => paths.map((p) => (p ? (s.byPath[p] ?? null) : null))));
+  const originVersion = useLibrarySourceOrigins((s) => s.version);
+
+  useEffect(() => {
+    for (const t of tabs) {
+      if (t.input.kind === "file" && isMaterializedJavaCandidate(t.input.path)) {
+        void requestLibrarySourceOrigin(t.input.path);
+      }
+    }
+  }, [tabs, originVersion]);
 
   const hints = useTitleHints();
   const [dropZone, setDropZone] = useState<DropZone | null>(null);
@@ -223,7 +268,9 @@ function PaneView({ paneId }: { paneId: string }) {
     void tintRevision;
     const names = tabs.map((t) => tabTitle(t.input, kinds));
     return tabs.map((t, i) => {
-      const full = names[i]!;
+      const origin = t.input.kind === "file" ? origins[i] : null;
+      const rawName = names[i]!;
+      const full = origin?.decompiled ? rawName.replace(/\.java$/i, ".class") : rawName;
       const dot = full.lastIndexOf(".");
       const kindTint = tabTint(t.input, kinds);
       const tint =
@@ -242,6 +289,11 @@ function PaneView({ paneId }: { paneId: string }) {
       const file = t.input.kind === "file" && t.input.path ? files.get(t.input.path) : undefined;
       const title = markModified && dirty[i] ? `*${name}` : name;
       const prefix = t.input.kind === "file" && dupe ? (dupe.endsWith("/") ? dupe : `${dupe}/`) : null;
+      const originTooltip = origin
+        ? showFullPathOnHover
+          ? `${sourceOriginContainer(origin)}\n${t.input.path ?? name}`
+          : sourceOriginContainer(origin)
+        : null;
       return {
         id: t.id,
         label: prefix ? (
@@ -261,7 +313,7 @@ function PaneView({ paneId }: { paneId: string }) {
         verbatim: true,
         icon: showFileIcon
           ? t.input.kind === "file" && t.input.path
-            ? (tabIcons[i] ?? file?.icon)
+            ? (tabIcons[i] ?? (origin?.decompiled ? fileIconName(full) : file?.icon))
             : tabIcon(t.input, kinds)
           : undefined,
         italic: t.preview,
@@ -276,7 +328,7 @@ function PaneView({ paneId }: { paneId: string }) {
         // A decoration-tinted tab keeps the full `--tint-strength`; only the softer file
         // colour drops to `--file-tint-strength`, so a table matches its console.
         tintStrength: tints[i] || kindTint ? undefined : "var(--file-tint-strength)",
-        tooltip: virtualTooltip(t.input) ?? (showFullPathOnHover ? (t.input.path ?? name) : undefined),
+        tooltip: originTooltip ?? virtualTooltip(t.input) ?? (showFullPathOnHover ? (t.input.path ?? name) : undefined),
         trailing: kindMark,
       };
     });
@@ -292,6 +344,7 @@ function PaneView({ paneId }: { paneId: string }) {
     tints,
     tabLabels,
     tabIcons,
+    origins,
     fileColors,
     hints,
     showExtension,

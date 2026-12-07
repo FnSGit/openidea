@@ -3,7 +3,7 @@
  * for the right-clicked or active `Podfile`, else the project root's; in Find Action, Build › Xcode
  * and the Project view's context menu. The IDE doesn't install CocoaPods: without `pod` on PATH it
  * says so. Afterwards the run configurations are detected again (they build through the workspace
- * `pod install` writes, host: `ide_run::xcode::pods_workspace`) and the build server config is
+ * `pod install` writes, host: `ide_run::xcode::root_workspace`) and the build server config is
  * pointed at that workspace. Opening a project whose `Pods/Manifest.lock` differs from
  * `Podfile.lock` offers Pod Install.
  */
@@ -16,6 +16,7 @@ import {
   notifications,
   registerMenuGroup,
   registerMenuSlotItem,
+  type ContextMenuId,
   type MenuGroupContext,
 } from "@/workbench/contributions";
 import { loadConfigs, startRun, useRun } from "./store";
@@ -64,7 +65,7 @@ export function podsOutOfDate(podfileLock: string | null, manifestLock: string |
 
 /**
  * The workspace `pod install` wrote in a folder with these entries: the one named after an
- * `.xcodeproj`, else the first by name. Same rule as `ide_run::xcode::pods_workspace`.
+ * `.xcodeproj`, else the first by name. Same rule as `ide_run::xcode::root_workspace`.
  */
 export function podsWorkspace(names: readonly string[]): string | null {
   const workspaces = names.filter((n) => n.endsWith(".xcworkspace")).sort();
@@ -173,10 +174,13 @@ async function runPod(operation: PodOperation, path: string) {
   });
 }
 
-export function podMenu(ctx: MenuGroupContext) {
+/** In the project view, Pod Install is the shared install item (`run.installDependencies`). */
+export function podMenu(ctx: MenuGroupContext, menu?: ContextMenuId) {
   const path = ctx.paths.length === 1 ? ctx.paths[0]! : "";
   if (!path.endsWith(PODFILE)) return [];
-  return Object.values(ACTIONS).map((a) => ({ kind: "action" as const, action: a.id, arg: path }));
+  return Object.values(ACTIONS)
+    .filter((a) => menu !== "projectView" || a !== ACTIONS.install)
+    .map((a) => ({ kind: "action" as const, action: a.id, arg: path }));
 }
 
 /** The native Build menu's Xcode submenu (`ide_host::menu::DYNAMIC_XCODE_BUILD`). */
@@ -248,7 +252,7 @@ export function registerCocoaPodsActions(): () => void {
     registerMenuGroup({
       id: "cocoapods",
       menus: ["projectView", "editorTab", "editor"],
-      items: (_menu, ctx) => podMenu(ctx),
+      items: (menu, ctx) => podMenu(ctx, menu),
     }),
     useProject.subscribe((s, prev) => {
       if (s.project?.root !== prev.project?.root || s.project?.trusted !== prev.project?.trusted)

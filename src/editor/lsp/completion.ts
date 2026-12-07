@@ -78,7 +78,10 @@ import { pythonInheritanceGraph } from "@/editor/navigation/inheritanceGraph";
 interface RequestContext {
   doc: number;
   path: string;
+  /** Display mode for rendering code (`Java`). */
   language: string | null;
+  /** Language id (`java`) for language-specific edits. */
+  languageId?: string;
   /** Caret offset and document at request time; item ranges refer to these. */
   pos: number;
   text: Text;
@@ -247,12 +250,14 @@ function applyLsp(view: EditorView, completion: Completion, from: number, to: nu
 
 function completionInsertText(
   item: CompletionItem,
-  language: string | null,
+  language: string | undefined,
   doc: Text,
   from: number,
   to: number,
 ): string {
   const { insertText } = item;
+  if (language === "java" && item.kind === "keyword" && JUMP_KEYWORDS.has(insertText))
+    return insertText + javaJumpTail(doc, from, to);
   // JDT LS can append a space to a bare annotation name. It is useful only as a separator.
   if (language !== "java" || item.kind !== "interface" || insertText !== `${item.label} `) return insertText;
   const line = doc.lineAt(from);
@@ -260,6 +265,38 @@ function completionInsertText(
   const after = doc.sliceString(to, to + 2);
   if (!/@(?:[\p{L}\p{N}\p{M}_$]+\.)*$/u.test(before) || identifierEnd(after, 0) > 0) return insertText;
   return item.label;
+}
+
+const JUMP_KEYWORDS = new Set(["break", "continue"]);
+const LABEL =
+  /[\n;{}]\s*(?!case\b|default\b)[\p{L}_$][\p{L}\p{N}_$]*\s*:\s*(?:for|while|do|switch)?\s*(?:\([^]*\))?\s*$/u;
+/** How far back the enclosing statements are looked for. */
+const LABEL_SCAN = 20_000;
+
+/**
+ * What follows a completed `break` / `continue` in Java (#7358), as in IDEA: `;`, or a space for
+ * the label inside a labeled statement; nothing when the line already goes on (`break;`, `break outer`).
+ */
+function javaJumpTail(doc: Text, from: number, to: number): string {
+  const after = doc.sliceString(to, doc.lineAt(to).to);
+  if (/^\s*[;\p{L}\p{N}_$]/u.test(after)) return "";
+  return insideLabeledStatement(doc, from) ? " " : ";";
+}
+
+/** Whether a block enclosing `pos` is a labeled statement's (`outer: for (…) {`); comments and strings are not skipped. */
+function insideLabeledStatement(doc: Text, pos: number): boolean {
+  const start = Math.max(0, pos - LABEL_SCAN);
+  const text = doc.sliceString(start, pos);
+  let depth = 0;
+  for (let i = text.length - 1; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === "}") depth++;
+    else if (ch === "{") {
+      if (depth > 0) depth--;
+      else if (LABEL.test("\n" + text.slice(Math.max(0, i - 400), i))) return true;
+    }
+  }
+  return false;
 }
 
 /** ↵ (`insert`) or ⇥ (`replace`: also overwrites the rest of the identifier). */
@@ -308,7 +345,7 @@ export function applyLspCompletion(
     return;
   }
 
-  const insertText = completionInsertText(item, req.language, state.doc, start, end);
+  const insertText = completionInsertText(item, req.languageId, state.doc, start, end);
   let insertedParens: ReturnType<typeof callParens> = null;
   let bareCall: number | null = null;
   if (item.isSnippet) {
@@ -409,8 +446,8 @@ function applyAtCarets(
 
   // Parentheses depend on what follows each site: `a.cr|` gets them, `b.cr|()` does not.
   const textAt = (site: { from: number; to: number }): { text: string; caret: number } => {
-    const { language, path } = completion.req;
-    const insertText = completionInsertText(item, language, state.doc, site.from, site.to);
+    const { languageId, path } = completion.req;
+    const insertText = completionInsertText(item, languageId, state.doc, site.from, site.to);
     if (item.isSnippet) return lspSnippetToPlainWithCaret(insertText, snippetVariables(path));
     const parens = editorPrefs().completion.insertParentheses
       ? callParens(item, state.doc.lineAt(site.from), site.from, site.to)
@@ -768,8 +805,8 @@ export function makeCompletion(item: CompletionItem, req: RequestContext): LspCo
 
 /**
  * Sources other features contribute via the `openideaCompletion` language-data
- * key (live templates, postfix, SQL). Results starting where the first one
- * does are merged into one list. Options may carry `icon` (an icon name, `null`
+ * key (live templates, postfix, SQL). Results matching the longest typed
+ * prefix are merged into one list. Options may carry `icon` (an icon name, `null`
  * for none) and `typeText` (the right-aligned type column), like LSP items.
  */
 const contributedSource: CompletionSource = async (ctx) => {
@@ -782,13 +819,16 @@ const contributedSource: CompletionSource = async (ctx) => {
 export function mergeResults(results: readonly CompletionResult[]): CompletionResult | null {
   const [first] = results;
   if (!first || results.length === 1) return first ?? null;
-  const same = results.filter((r) => r.from === first.from);
+  // A contextual prefix such as a template path includes the word a generic source matches.
+  const longest = results.reduce((best, r) => (r.from < best.from ? r : best), first);
+  const same = results.filter((r) => r.from === longest.from);
+  if (same.length === 1) return longest;
   const validFor = same.every(
-    (r) => r.validFor instanceof RegExp && r.validFor.source === (first.validFor as RegExp | undefined)?.source,
+    (r) => r.validFor instanceof RegExp && r.validFor.source === (longest.validFor as RegExp | undefined)?.source,
   )
-    ? first.validFor
+    ? longest.validFor
     : undefined;
-  return { from: first.from, to: first.to, options: same.flatMap((r) => r.options), validFor };
+  return { from: longest.from, to: longest.to, options: same.flatMap((r) => r.options), validFor };
 }
 
 /** Rendering extras of contributed (non-LSP) options. */
@@ -865,7 +905,14 @@ async function lspCompletionSource(ctx: CompletionContext): Promise<CompletionRe
       return null;
     }
   }
-  const req: RequestContext = { doc: doc.doc, path: doc.path, language: doc.uiMode, pos: ctx.pos, text: ctx.state.doc };
+  const req: RequestContext = {
+    doc: doc.doc,
+    path: doc.path,
+    language: doc.uiMode,
+    languageId: doc.language,
+    pos: ctx.pos,
+    text: ctx.state.doc,
+  };
   const prefs = editorPrefs().completion;
   let items = withoutDuplicates(
     prefs.matchCase
@@ -1039,6 +1086,7 @@ export function smartTypeCompletion(view: EditorView): boolean {
 /** Show suggestions as you type: sources only answer explicit requests when it is off. */
 function gated(source: CompletionSource): CompletionSource {
   return (ctx) => {
+    if (ctx.explicit && ctx.view) explicitLookups.add(ctx.view);
     if (ctx.state.field(smartLookup, false) && source !== claimingLspSource) return null;
     const only = exclusiveSource(ctx);
     if (only) return source === contributedSource ? only(ctx) : null;
@@ -1068,6 +1116,8 @@ export const COMMIT_CHARS = [".", ",", ";", "=", " ", ":", "("];
 const focusedLookups = new WeakSet<EditorView>();
 /** Explicit invocations waiting for their first result (single candidate → insert it). */
 const explicitPending = new WeakSet<EditorView>();
+/** Lookups requested explicitly by any entry point (⌃Space, ⌘J, a snippet field), not opened by typing. */
+const explicitLookups = new WeakSet<EditorView>();
 
 const NAVIGATION_KEYS = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown"]);
 
@@ -1111,7 +1161,8 @@ const lookupKeys = Prec.highest(
   }),
 );
 
-function moveLookup(view: EditorView, forward: boolean): boolean {
+/** Moves the open lookup's selection down or up; false when no lookup is open. */
+export function moveLookup(view: EditorView, forward: boolean): boolean {
   if (completionStatus(view.state) !== "active") return false;
   focusedLookups.add(view);
   return moveCompletionSelection(forward)(view);
@@ -1132,6 +1183,7 @@ const lookupTracker = ViewPlugin.fromClass(
       const view = this.view;
       if (status === null) {
         focusedLookups.delete(view);
+        explicitLookups.delete(view);
         resetLookupDocs();
         if (explicitPending.has(view)) {
           explicitPending.delete(view);
@@ -1356,10 +1408,16 @@ export function completionExtension() {
             if (completionStatus(view.state) !== "active") return false;
             replaceMode = true;
             try {
-              return acceptCompletion(view);
+              if (acceptCompletion(view)) return true;
             } finally {
               replaceMode = false;
             }
+            // A lookup that typing opened, refused only by CodeMirror's interactionDelay: close it so Tab
+            // does what it does without one (expand a template, move to a field) instead of inserting
+            // a tab. A lookup the user requested or navigated keeps Tab.
+            if (selectedCompletion(view.state) && !explicitLookups.has(view) && !focusedLookups.has(view))
+              closeCompletion(view);
+            return false;
           },
         },
       ]),

@@ -42,7 +42,7 @@ impl BuildGraph {
     fn artifacts(&self, inv: &Invocation) -> Result<Option<String>, Error> {
         let project = inv.project().ok_or("no project")?;
         let lines: Vec<String> =
-            project.build_artifacts()?.into_iter().map(|a| format!("{} {}", a.path, a.stamp)).collect();
+            project.dependency_artifacts()?.into_iter().map(|a| format!("{} {}", a.path, a.stamp)).collect();
         Ok(Some(lines.join("\n")))
     }
 
@@ -51,8 +51,8 @@ impl BuildGraph {
     fn artifact_entries(&self, inv: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         let project = inv.project().ok_or("no project")?;
         let glob = arg.filter(|g| !g.is_empty()).unwrap_or("**/*.xml");
-        let artifacts: Vec<String> = project.build_artifacts()?.into_iter().map(|a| a.path).collect();
-        let entries = project.build_artifact_entries(&artifacts, glob, 100)?;
+        let artifacts: Vec<String> = project.dependency_artifacts()?.into_iter().map(|a| a.path).collect();
+        let entries = project.artifact_entries(&artifacts, glob, 100)?;
         Ok(Some(entries.iter().map(entry_line).collect::<Vec<_>>().join("\n")))
     }
 
@@ -60,7 +60,7 @@ impl BuildGraph {
     fn artifact_entries_of(&self, inv: &Invocation, arg: Option<&str>) -> Result<Option<String>, Error> {
         let project = inv.project().ok_or("no project")?;
         let path = arg.filter(|p| !p.is_empty()).ok_or("no jar")?;
-        let entries = project.build_artifact_entries(&[path.to_string()], "**/*", 100)?;
+        let entries = project.artifact_entries(&[path.to_string()], "**/*", 100)?;
         Ok(Some(entries.iter().map(entry_line).collect::<Vec<_>>().join("\n")))
     }
 }

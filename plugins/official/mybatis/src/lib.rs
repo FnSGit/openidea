@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 pub mod java_repository;
+mod kotlin;
 
 /// How long a namespace without an XML file is not looked up again.
 const INDEX_TTL: Duration = Duration::from_secs(30);
@@ -109,7 +110,7 @@ pub struct Param {
 }
 
 /// `#{…}` / `${…}` inside one method's `@Select`/`@Insert`/`@Update`/`@Delete`
-/// SQL strings: `method` indexes `MapperJava::methods`, `strings` covers the
+/// SQL strings: `method` indexes `MapperInterface::methods`, `strings` covers the
 /// SQL string literals, each `Named` in `params` covers one whole `#{…}` /
 /// `${…}` match.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,7 +120,7 @@ pub struct AnnotationSql {
     pub params: Vec<Named>,
 }
 
-/// `@ResultMap("…")` on one method: `method` indexes `MapperJava::methods`,
+/// `@ResultMap("…")` on one method: `method` indexes `MapperInterface::methods`,
 /// `name` covers the id string (quotes excluded).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultMapRef {
@@ -127,9 +128,9 @@ pub struct ResultMapRef {
     pub name: Named,
 }
 
-/// A Java interface.
+/// A mapper interface.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct MapperJava {
+pub struct MapperInterface {
     /// Fully qualified name.
     pub name: Option<String>,
     /// The interface's own name (for `<mapper namespace>` targets).
@@ -641,10 +642,10 @@ fn result_map_of(head: &str) -> (Vec<LitSpan>, Vec<LitSpan>) {
 }
 
 /// The interface's name and methods (with their parameter names).
-pub fn parse_java(text: &str) -> MapperJava {
+pub fn parse_java(text: &str) -> MapperInterface {
     let package =
         text.lines().find_map(|l| l.trim().strip_prefix("package ").map(|p| p.trim_end_matches(';').trim().to_owned()));
-    let Some(i) = text.find("interface ") else { return MapperJava::default() };
+    let Some(i) = text.find("interface ") else { return MapperInterface::default() };
     let rest = &text[i + 10..];
     let indent = rest.len() - rest.trim_start().len();
     let simple: String = rest[indent..].chars().take_while(|c| ident(*c)).collect();
@@ -740,7 +741,7 @@ pub fn parse_java(text: &str) -> MapperJava {
             _ => i += 1,
         }
     }
-    MapperJava { name, decl, methods, annotation_sql, result_refs, result_ids }
+    MapperInterface { name, decl, methods, annotation_sql, result_refs, result_ids }
 }
 
 /// The pattern that matches `text` literally.
@@ -800,7 +801,7 @@ fn read_jar_entry(project: &Project, artifact: &str, entry: &str) -> Option<Mapp
     // An entry path with a wildcard of its own is read with the XML glob.
     let glob = if entry.contains(['*', '?', '[', ']', '{', '}']) { ENTRY_GLOB } else { entry };
     let artifacts = [artifact.to_owned()];
-    let entries = project.build_artifact_entries(&artifacts, glob, MAX_CLASSPATH_ENTRIES).ok()?;
+    let entries = project.artifact_entries(&artifacts, glob, MAX_CLASSPATH_ENTRIES).ok()?;
     let entry = entries.into_iter().find(|e| e.entry_path == entry)?;
     Some(parse_xml(entry.text.as_deref()?))
 }
@@ -822,12 +823,12 @@ fn class_targets(namespace: &str) -> Vec<Location> {
     let glob = format!("**/{}.class", namespace.replace('.', "/"));
     let mut out = Vec::new();
     for project in host::projects().unwrap_or_default() {
-        let Ok(artifacts) = project.build_artifacts() else { continue };
+        let Ok(artifacts) = project.dependency_artifacts() else { continue };
         let paths: Vec<String> = artifacts.into_iter().map(|a| a.path).collect();
         if paths.is_empty() {
             continue;
         }
-        let Ok(entries) = project.build_artifact_entries(&paths, &glob, MAX_CLASSPATH_ENTRIES) else { continue };
+        let Ok(entries) = project.artifact_entries(&paths, &glob, MAX_CLASSPATH_ENTRIES) else { continue };
         for entry in entries {
             out.push(Location {
                 path: format!("{}!/{}", entry.artifact_path, entry.entry_path),
@@ -842,10 +843,13 @@ fn class_targets(namespace: &str) -> Vec<Location> {
 /// is declared.
 type RepoMethods = Vec<(String, Location)>;
 
+type FileIndex = BTreeMap<String, BTreeMap<String, (Instant, Option<String>)>>;
+
 #[derive(Default)]
 pub struct Navigator {
     /// project root → namespace → (when it was looked up, the XML mapping it, if any).
-    xml_index: BTreeMap<String, BTreeMap<String, (Instant, Option<String>)>>,
+    xml_index: FileIndex,
+    kotlin_index: FileIndex,
     /// Other mappers looked up for the file being linked (see [`MAX_OTHER_MAPPERS`]).
     other_mappers: BTreeSet<String>,
     /// project root → namespace → the project's XML files the namespace
@@ -1030,16 +1034,66 @@ impl Navigator {
         hit
     }
 
-    /// The interface `namespace` names (`com.acme.UserMapper` → `**/com/acme/UserMapper.java`).
-    fn java_for(project: &Project, namespace: &str) -> Option<(String, MapperJava)> {
-        // A Java name only: anything else would be read as a glob.
+    /// Resolve the declaration by its package and name. A Kotlin interface can
+    /// live outside a package-named directory or in a differently named file.
+    fn interface_for(&mut self, project: &Project, namespace: &str) -> Option<(String, MapperInterface)> {
         if namespace.is_empty() || !namespace.chars().all(|c| ident(c) || c == '.') {
             return None;
         }
         let rel = format!("**/{}.java", namespace.replace('.', "/"));
-        let path = project.find_files(&rel, 1).ok()?.into_iter().next()?;
-        let java = parse_java(&project.read_file(&path).ok()?);
-        (java.name.as_deref() == Some(namespace)).then_some((path, java))
+        let java = project.find_files(&rel, 1).ok().and_then(|paths| paths.into_iter().next());
+        if let Some(path) = java
+            && let Ok(text) = project.read_file(&path)
+        {
+            let mapper = parse_java(&text);
+            if mapper.name.as_deref() == Some(namespace) {
+                return Some((path, mapper));
+            }
+        }
+        let read = |path: &str| {
+            kotlin::parse(&project.read_file(path).ok()?)
+                .into_iter()
+                .find(|mapper| mapper.name.as_deref() == Some(namespace))
+        };
+        let simple = namespace.rsplit('.').next()?;
+        let paths = project.find_files(&format!("**/{simple}.kt"), MAX_MAPPERS).unwrap_or_default();
+        let resolve = |path: String| {
+            let mapper = read(&path)?;
+            Some((path, mapper))
+        };
+        if let Some(found) = paths.into_iter().find_map(resolve) {
+            return Some(found);
+        }
+        let root = project.root().ok()?;
+        match self.kotlin_index.get(&root).and_then(|m| m.get(namespace)) {
+            Some((_, Some(path))) => {
+                if let Some(mapper) = read(path) {
+                    return Some((path.clone(), mapper));
+                }
+            }
+            Some((at, None)) if at.elapsed() < INDEX_TTL => return None,
+            _ => {}
+        }
+        if project.find_files("**/*.kt", 1).ok()?.is_empty() {
+            return None;
+        }
+        let name = simple.replace('$', "\\$");
+        let query = TextQuery {
+            pattern: format!(r"\binterface\s+`?{name}`?\b"),
+            regex: true,
+            case_sensitive: true,
+            include: vec!["**/*.kt".into()],
+            ..Default::default()
+        };
+        let search = project.search_text(&query, MAX_MAPPERS).ok()?;
+        let paths: BTreeSet<_> = search.matches.into_iter().map(|m| m.location.path).collect();
+        let hit = paths.into_iter().find_map(resolve);
+        let index = self.kotlin_index.entry(root).or_default();
+        if index.len() >= MAX_INDEXED {
+            index.retain(|_, (at, _)| at.elapsed() < INDEX_TTL);
+        }
+        index.insert(namespace.to_owned(), (Instant::now(), hit.as_ref().map(|(path, _)| path.clone())));
+        hit
     }
 
     /// The project's XML files that hold the statement `id` of `namespace`:
@@ -1428,16 +1482,16 @@ impl Navigator {
     /// The jar's path is not inside a project, so every open project is
     /// asked for the interface's source. `at` limits the answer to the
     /// names at that position.
-    fn jar_links(doc: &Document, at: Option<Position>) -> Vec<(Named, Location, String)> {
+    fn jar_links(&mut self, doc: &Document, at: Option<Position>) -> Vec<(Named, Location, String)> {
         let xml = parse_xml(&doc.text);
         let Some(ns) = xml.namespace.clone() else { return Vec::new() };
         let mut out: Vec<(Named, Location, String)> = Vec::new();
         let mut interface_found = false;
         for project in host::projects().unwrap_or_default() {
-            let Some((path, java)) = Self::java_for(&project, &ns.name) else { continue };
+            let Some((path, mapper)) = self.interface_for(&project, &ns.name) else { continue };
             interface_found = true;
             let simple = ns.name.rsplit('.').next().unwrap_or(&ns.name).to_owned();
-            if let Some(decl) = &java.decl
+            if let Some(decl) = &mapper.decl
                 && wanted(&ns, at)
             {
                 out.push((
@@ -1450,7 +1504,7 @@ impl Navigator {
                 if !wanted(statement, at) {
                     continue;
                 }
-                let Some((method, _)) = java.methods.iter().find(|(m, _)| m.name == statement.name) else { continue };
+                let Some((method, _)) = mapper.methods.iter().find(|(m, _)| m.name == statement.name) else { continue };
                 out.push((
                     statement.clone(),
                     Location { path: path.clone(), range: method.range },
@@ -1489,7 +1543,7 @@ impl Navigator {
         // A mapper XML of a dependency jar: the jar is not inside a project,
         // so the open projects are asked for the mapper.
         if doc.language == "xml" && jar_entry(&doc.path).is_some() {
-            return Self::jar_links(doc, at);
+            return self.jar_links(doc, at);
         }
         let Some(project) = project_of(&doc.path) else { return Vec::new() };
         if doc.language == "xml" {
@@ -1497,13 +1551,13 @@ impl Navigator {
             let Some(ns) = xml.namespace.clone() else { return Vec::new() };
             let mut out = Vec::new();
             // `<mapper namespace>` → the interface; statement ids → methods.
-            let interface = Self::java_for(&project, &ns.name);
+            let interface = self.interface_for(&project, &ns.name);
             // The statements the interface has a method for: they are the
             // interface's own.
             let mut covered: BTreeSet<String> = BTreeSet::new();
-            if let Some((path, java)) = &interface {
+            if let Some((path, mapper)) = &interface {
                 let simple = ns.name.rsplit('.').next().unwrap_or(&ns.name).to_owned();
-                if let Some(decl) = &java.decl
+                if let Some(decl) = &mapper.decl
                     && wanted(&ns, at)
                 {
                     out.push((
@@ -1513,11 +1567,11 @@ impl Navigator {
                     ));
                 }
                 out.extend(xml.statements.iter().filter(|s| wanted(s, at)).filter_map(|s| {
-                    let (m, _) = java.methods.iter().find(|(m, _)| m.name == s.name)?;
+                    let (m, _) = mapper.methods.iter().find(|(m, _)| m.name == s.name)?;
                     let tip = format!("{simple}.{}()", m.name);
                     Some((s.clone(), Location { path: path.clone(), range: m.range }, tip))
                 }));
-                covered = java.methods.iter().map(|(m, _)| m.name.clone()).collect();
+                covered = mapper.methods.iter().map(|(m, _)| m.name.clone()).collect();
             }
             // The mapper interface is in no project: its class in the
             // dependency jars is the target.
@@ -1577,76 +1631,90 @@ impl Navigator {
             out
         } else {
             let mut out = self.repository_links(doc, at);
-            let java = parse_java(&doc.text);
-            let Some(name) = java.name.clone() else { return out };
-            let simple = name.rsplit('.').next().unwrap_or(&name).to_owned();
-            // `@ResultMap("…")`: the `@Results(id = "…")` in this file when
-            // present, else the XML mapper's `<resultMap>`. Needs no XML for
-            // pure-annotation mappers.
-            let xml = self.xml_for(&project, &name);
-            for r in &java.result_refs {
-                if !wanted(&r.name, at) {
-                    continue;
-                }
-                if let Some((method, def)) = java.result_ids.iter().find(|(_, d)| d.name == r.name.name) {
-                    let (m, _) = &java.methods[*method];
-                    out.push((
-                        r.name.clone(),
-                        Location { path: doc.path.clone(), range: def.range },
-                        format!("{simple}.{}(): {}", m.name, def.name),
-                    ));
-                } else if let Some((path, xml)) = &xml
-                    && let Some(def) = xml.result_maps.iter().find(|m| m.name == r.name.name)
-                {
-                    let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
-                    out.push((
-                        r.name.clone(),
-                        Location { path: path.clone(), range: def.range },
-                        format!("{file}: {}", def.name),
-                    ));
-                }
-            }
-            // The statements of the mapper: the project's XML holds them.
-            let mut covered: BTreeSet<&str> = BTreeSet::new();
-            if let Some((path, xml)) = &xml {
-                let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
-                for (m, _) in &java.methods {
-                    if !wanted(m, at) {
-                        continue;
-                    }
-                    let Some(s) = xml.statements.iter().find(|s| s.name == m.name) else { continue };
-                    covered.insert(m.name.as_str());
-                    out.push((
-                        m.clone(),
-                        Location { path: path.clone(), range: s.range },
-                        format!("{file}: {}", s.name),
-                    ));
-                }
-            }
-            // The project's XML does not hold every statement: a dependency
-            // jar may.
-            if is_mapper_namespace(&name) {
-                let missing: Vec<&str> =
-                    java.methods.iter().map(|(m, _)| m.name.as_str()).filter(|n| !covered.contains(n)).collect();
-                if !missing.is_empty() {
-                    for (path, xml) in Self::classpath_mappers(&project, &name) {
-                        let file = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
-                        for (m, _) in &java.methods {
-                            if !wanted(m, at) || !missing.contains(&m.name.as_str()) {
-                                continue;
-                            }
-                            let Some(s) = xml.statements.iter().find(|s| s.name == m.name) else { continue };
-                            out.push((
-                                m.clone(),
-                                Location { path: path.clone(), range: s.range },
-                                format!("{file}: {}", s.name),
-                            ));
-                        }
-                    }
-                }
+            let interfaces = match doc.language.as_str() {
+                "kotlin" => kotlin::parse(&doc.text).into_iter().filter(|m| !m.methods.is_empty()).collect(),
+                "java" => vec![parse_java(&doc.text)],
+                _ => Vec::new(),
+            };
+            for mapper in interfaces {
+                out.extend(self.interface_links(doc, &project, mapper, at));
             }
             out
         }
+    }
+
+    fn interface_links(
+        &mut self,
+        doc: &Document,
+        project: &Project,
+        mapper: MapperInterface,
+        at: Option<Position>,
+    ) -> Vec<(Named, Location, String)> {
+        let Some(name) = mapper.name.as_ref() else { return Vec::new() };
+        let simple = name.rsplit('.').next().unwrap_or(name).to_owned();
+        // `@ResultMap("…")`: the `@Results(id = "…")` in this file when
+        // present, else the XML mapper's `<resultMap>`. Needs no XML for
+        // pure-annotation mappers.
+        let xml = self.xml_for(project, name);
+        let mut out: Vec<(Named, Location, String)> = Vec::new();
+        for r in &mapper.result_refs {
+            if !wanted(&r.name, at) {
+                continue;
+            }
+            if let Some((method, def)) = mapper.result_ids.iter().find(|(_, d)| d.name == r.name.name) {
+                let (m, _) = &mapper.methods[*method];
+                out.push((
+                    r.name.clone(),
+                    Location { path: doc.path.clone(), range: def.range },
+                    format!("{simple}.{}(): {}", m.name, def.name),
+                ));
+            } else if let Some((path, xml)) = &xml
+                && let Some(def) = xml.result_maps.iter().find(|m| m.name == r.name.name)
+            {
+                let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+                out.push((
+                    r.name.clone(),
+                    Location { path: path.clone(), range: def.range },
+                    format!("{file}: {}", def.name),
+                ));
+            }
+        }
+        // The statements of the mapper: the project's XML holds them.
+        let mut covered: BTreeSet<&str> = BTreeSet::new();
+        if let Some((path, xml)) = &xml {
+            let file = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+            for (m, _) in &mapper.methods {
+                if !wanted(m, at) {
+                    continue;
+                }
+                let Some(s) = xml.statements.iter().find(|s| s.name == m.name) else { continue };
+                covered.insert(m.name.as_str());
+                out.push((m.clone(), Location { path: path.clone(), range: s.range }, format!("{file}: {}", s.name)));
+            }
+        }
+        // The project's XML does not hold every statement: a dependency
+        // jar may.
+        if is_mapper_namespace(name) {
+            let missing: Vec<&str> =
+                mapper.methods.iter().map(|(m, _)| m.name.as_str()).filter(|n| !covered.contains(n)).collect();
+            if !missing.is_empty() {
+                for (path, xml) in Self::classpath_mappers(project, name) {
+                    let file = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned();
+                    for (m, _) in &mapper.methods {
+                        if !wanted(m, at) || !missing.contains(&m.name.as_str()) {
+                            continue;
+                        }
+                        let Some(s) = xml.statements.iter().find(|s| s.name == m.name) else { continue };
+                        out.push((
+                            m.clone(),
+                            Location { path: path.clone(), range: s.range },
+                            format!("{file}: {}", s.name),
+                        ));
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1748,7 +1816,7 @@ impl Providers for Navigator {
         let xml = parse_xml(&doc.text);
         let Some(ns) = xml.namespace.clone().map(|n| n.name) else { return Vec::new() };
         let Some(project) = project_of(&doc.path) else { return Vec::new() };
-        let Some((_, java)) = Self::java_for(&project, &ns) else { return Vec::new() };
+        let Some((_, mapper)) = self.interface_for(&project, &ns) else { return Vec::new() };
         let line_start = before.rfind('\n').map_or(0, |i| i + 1);
         let line = &before[line_start..];
         // Inside `id="…` of a statement tag: the interface's unmapped methods.
@@ -1758,7 +1826,7 @@ impl Providers for Navigator {
         {
             let typed = &line[i + 4..];
             let Some(start) = replace_start(at, typed) else { return Vec::new() };
-            return java
+            return mapper
                 .methods
                 .iter()
                 .filter(|(m, _)| m.name.starts_with(typed) && !xml.statements.iter().any(|s| s.name == m.name))
@@ -1794,7 +1862,8 @@ impl Providers for Navigator {
             let typed = &before[i + 2..];
             let here = position(&doc.text, cursor);
             let statement = xml.statements.iter().rev().find(|s| s.range.start < here);
-            let Some((_, params)) = statement.and_then(|s| java.methods.iter().find(|(m, _)| m.name == s.name)) else {
+            let Some((_, params)) = statement.and_then(|s| mapper.methods.iter().find(|(m, _)| m.name == s.name))
+            else {
                 return Vec::new();
             };
             let Some(start) = replace_start(at, typed) else { return Vec::new() };
@@ -2017,6 +2086,74 @@ mod tests {
 
     fn doc(path: &str, language: &str, text: &str) -> Document {
         Document { path: path.into(), language: language.into(), version: 1, text: text.into() }
+    }
+
+    #[test]
+    fn navigates_between_kotlin_and_xml() {
+        const KOTLIN: &str = concat!(
+            "package com.acme\n",
+            "interface UserMapper : BaseMapper<User> {\n",
+            "    @MapperHint(\"😀\") fun findById(@Param(\"id\") userId: Long): User?\n",
+            "    fun insert(user: User): Int\n",
+            "    fun <T> search(values: Map<String, T>, limit: Int): List<User>\n",
+            "    object Other { fun unrelated() {} }\n",
+            "}\n",
+        );
+        let host = MockHost::install();
+        let kotlin_path = "module/src/main/kotlin/UserMapper.kt";
+        let xml_path = "module/src/main/resources/mapper/UserMapper.xml";
+        host.add_file(kotlin_path, KOTLIN);
+        add_mapper(&host, xml_path, XML);
+        let kotlin = doc(&format!("/project/{kotlin_path}"), "kotlin", KOTLIN);
+        let xml = doc(&format!("/project/{xml_path}"), "xml", XML);
+        let mut navigator = Navigator::default();
+        let marker_lines = |markers: Vec<LineMarker>| markers.iter().map(|m| m.line).collect::<Vec<_>>();
+        assert_eq!(marker_lines(navigator.line_markers(&kotlin)), [2, 3]);
+        assert_eq!(marker_lines(navigator.line_markers(&xml)), [1, 2, 5]);
+
+        let from_kotlin = navigator.definition(&kotlin, Position::new(2, 26));
+        assert_eq!(from_kotlin[0].path, xml.path);
+        assert_eq!(from_kotlin[0].range.start, Position::new(2, 14));
+        let namespace = navigator.definition(&xml, Position::new(1, 25));
+        assert_eq!(namespace[0].path, kotlin.path);
+        assert_eq!(namespace[0].range.start, Position::new(1, 10));
+        let statement = navigator.definition(&xml, Position::new(2, 16));
+        assert_eq!(statement[0].path, kotlin.path);
+        assert_eq!(statement[0].range.start, Position::new(2, 26));
+
+        let items = navigator.completion(&xml, Position::new(8, 14), None);
+        assert_eq!(items.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["search"]);
+        let xml = doc(&xml.path, "xml", &XML.replace("#{id}", "#{"));
+        let params = navigator.completion(&xml, Position::new(3, 38), None);
+        assert_eq!(params.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["id"]);
+    }
+
+    #[test]
+    fn finds_kotlin_mapper_in_a_differently_named_file() {
+        let host = MockHost::install();
+        let path = "module/src/main/kotlin/Mappers.kt";
+        host.add_file(path, "package com.acme\n/* /* nested */ interface Fake */\ninterface Empty\ninterface UserMapper { fun findById(): User }\n");
+        host.on_search(move |query, _| {
+            assert_eq!(query.include, ["**/*.kt"]);
+            assert!(query.pattern.contains("UserMapper"));
+            Ok(TextSearch {
+                matches: vec![TextMatch {
+                    location: Location {
+                        path: format!("/project/{path}"),
+                        range: Range::new(Position::new(3, 0), Position::new(3, 0)),
+                    },
+                    line: String::new(),
+                }],
+                limit_hit: false,
+            })
+        });
+        let mut navigator = Navigator::default();
+        let xml = doc("/project/UserMapper.xml", "xml", XML);
+        let namespace = navigator.definition(&xml, Position::new(1, 25));
+        assert_eq!(namespace[0].path, format!("/project/{path}"));
+        assert_eq!(namespace[0].range.start, Position::new(3, 10));
+        let statement = navigator.definition(&xml, Position::new(2, 16));
+        assert_eq!(statement[0].range.start, Position::new(3, 27));
     }
 
     #[test]
@@ -2431,9 +2568,10 @@ mod tests {
         assert!(pattern.contains(r"a\|b\.x\[0\]"), "{pattern}");
         let _host = setup();
         let project = host::projects().unwrap().remove(0);
-        assert!(Navigator::java_for(&project, "com.acme.UserMapper").is_some());
-        assert!(Navigator::java_for(&project, "com.*.UserMapper").is_none());
-        assert!(Navigator::java_for(&project, "").is_none());
+        let mut navigator = Navigator::default();
+        assert!(navigator.interface_for(&project, "com.acme.UserMapper").is_some());
+        assert!(navigator.interface_for(&project, "com.*.UserMapper").is_none());
+        assert!(navigator.interface_for(&project, "").is_none());
     }
 
     #[test]
@@ -2943,11 +3081,11 @@ mod tests {
             Ok(TextSearch { matches, limit_hit: false })
         });
         // The jar holds the statement the project's XML misses.
-        host.set_build_artifacts(vec![
+        host.set_dependency_artifacts(vec![
             BuildArtifact { path: "/m2/mapper.jar".into(), stamp: "1:100".into() },
             BuildArtifact { path: "/m2/other.jar".into(), stamp: "1:100".into() },
         ]);
-        host.set_build_artifact_entries(vec![
+        host.set_artifact_entries(vec![
             ArtifactEntry {
                 artifact_path: "/m2/mapper.jar".into(),
                 entry_path: "mapper/IspSignBusiInfoMapper.xml".into(),
@@ -3026,8 +3164,8 @@ mod tests {
     #[test]
     fn classpath_query_logs_a_classpath_that_was_not_searched_completely() {
         let host = MockHost::install();
-        host.set_build_artifacts(vec![BuildArtifact { path: "/m2/mapper.jar".into(), stamp: "1:100".into() }]);
-        host.set_build_artifact_entries(vec![ArtifactEntry {
+        host.set_dependency_artifacts(vec![BuildArtifact { path: "/m2/mapper.jar".into(), stamp: "1:100".into() }]);
+        host.set_artifact_entries(vec![ArtifactEntry {
             artifact_path: "/m2/mapper.jar".into(),
             entry_path: "mapper/IspSignBusiInfoMapper.xml".into(),
             text: Some(BUSINESS_XML.into()),
@@ -3102,11 +3240,11 @@ mod tests {
     /// another. The host's index finds the entries naming the namespace;
     /// the counter counts the classpath queries the plugin makes.
     fn jar_setup(host: &MockHost) -> std::rc::Rc<std::cell::Cell<u32>> {
-        host.set_build_artifacts(vec![
+        host.set_dependency_artifacts(vec![
             BuildArtifact { path: "/m2/mapper.jar".into(), stamp: "1:100".into() },
             BuildArtifact { path: "/m2/model.jar".into(), stamp: "1:100".into() },
         ]);
-        host.set_build_artifact_entries(vec![
+        host.set_artifact_entries(vec![
             ArtifactEntry {
                 artifact_path: "/m2/mapper.jar".into(),
                 entry_path: "mapper/UserMapper.xml".into(),
@@ -3196,7 +3334,7 @@ mod tests {
         jar_setup(&host);
         // The entity's class is in the jar: the mapper class path is the
         // only thing that could name it, and it does not.
-        host.set_build_artifact_entries(vec![ArtifactEntry {
+        host.set_artifact_entries(vec![ArtifactEntry {
             artifact_path: "/m2/model.jar".into(),
             entry_path: "com/dcits/cisp/entity/IspSignBusiInfo.class".into(),
             text: None,
@@ -3213,11 +3351,11 @@ mod tests {
     fn several_jars_holding_the_mapper_class_are_the_candidates() {
         let host = MockHost::install();
         host.add_file("pom.xml", "<project/>");
-        host.set_build_artifacts(vec![
+        host.set_dependency_artifacts(vec![
             BuildArtifact { path: "/m2/model.jar".into(), stamp: "1:100".into() },
             BuildArtifact { path: "/m2/other.jar".into(), stamp: "1:100".into() },
         ]);
-        host.set_build_artifact_entries(vec![
+        host.set_artifact_entries(vec![
             ArtifactEntry {
                 artifact_path: "/m2/model.jar".into(),
                 entry_path: "com/acme/UserMapper.class".into(),
