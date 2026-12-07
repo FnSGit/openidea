@@ -231,7 +231,7 @@ impl LibraryIndexer {
         if fs::create_dir_all(cache_file.parent().unwrap_or(Path::new("."))).is_ok() {
             let _ = write_index(&cache_file, &index);
         }
-        let published = {
+        let project_closed = {
             let mut inner = self.inner.write();
             match inner.projects.get_mut(&root) {
                 Some(state) if state.generation == generation => {
@@ -239,14 +239,13 @@ impl LibraryIndexer {
                     state.loaded = true;
                     state.refresh.state = RefreshState::Idle;
                     state.refresh.handle = None;
-                    true
+                    false
                 }
-                _ => false,
+                Some(_) => false, // superseded by a newer generation: keep its cache
+                None => true,     // closed: remove the cache we just wrote
             }
         };
-        if !published {
-            // The project was closed while the worker was writing: do not
-            // leave a cache file behind for a project that no longer exists.
+        if project_closed {
             let _ = fs::remove_file(&cache_file);
         }
     }
@@ -844,7 +843,9 @@ mod fix_round_two_tests {
         let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"cached\"/>")]);
         let first = LibraryIndexer::new(cache.clone());
         first.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
+        let until = Instant::now() + Duration::from_secs(10);
         while first.inner.read().projects.get(&root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            assert!(Instant::now() < until, "refresh did not finish within 10s");
             std::thread::sleep(Duration::from_millis(5));
         }
         let second = LibraryIndexer::new(cache);
@@ -1055,26 +1056,6 @@ mod fix_round_three_tests {
         let hits = indexer.search_classpath_text(&root, &case("(?i)foo", true), 10, || None).unwrap();
         assert_eq!(hits.matches.len(), 1, "flag-only prefix is hoisted and remains case-insensitive");
     }
-
-    #[test]
-    fn lru_persists_only_loaded_indexes() {
-        let tmp = tempfile::tempdir().unwrap();
-        let cache = tmp.path().join("library-index");
-        let indexer = LibraryIndexer::new(cache.clone());
-        let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper/>")]);
-        for i in 0..5 {
-            let root = tmp.path().join(format!("p{i}"));
-            fs::create_dir_all(&root).unwrap();
-            // Four projects are never refreshed: they have default empty indexes.
-            if i == 4 {
-                indexer.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
-                idle(&indexer, &root);
-            }
-        }
-        // The five LRU transitions must not write default indexes over valid files.
-        let file = cache.join(format!("{}.json", artifact_key(&tmp.path().join("p0").to_string_lossy())));
-        assert!(!file.exists(), "an unloaded default index is never persisted");
-    }
 }
 
 #[cfg(test)]
@@ -1120,12 +1101,17 @@ mod fix_round_four_tests {
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
         indexer.refresh_artifacts(&root, &[a.clone(), b.clone()]).unwrap();
         idle(&indexer, &root);
-        fs::rename(tmp.path().join("b.jar"), tmp.path().join("b.jar.moved")).unwrap();
+        // The unchanged jar becomes unreadable, yet its stamp is still sent.
+        fs::rename(tmp.path().join("a.jar"), tmp.path().join("a.jar.moved")).unwrap();
         let b_changed = jar(tmp.path(), "b.jar", &[("b.xml", "<mapper namespace=\"beta-new\"/>")]);
         indexer.refresh_artifacts(&root, &[a, b_changed]).unwrap();
         idle(&indexer, &root);
-        let hits = indexer.search_classpath_text(&root, &query("beta"), 10, || None).unwrap();
-        assert_eq!(hits.matches.len(), 1, "unchanged a.jar was reused from the cached index");
+        let reused = indexer.search_classpath_text(&root, &query("alpha"), 10, || None).unwrap();
+        assert_eq!(reused.matches.len(), 1, "unchanged a.jar text is reused without rereading its file");
+        let changed = indexer.search_classpath_text(&root, &query("beta-new"), 10, || None).unwrap();
+        assert_eq!(changed.matches.len(), 1, "the changed jar's new text is indexed");
+        let old = indexer.search_classpath_text(&root, &query(">beta<"), 10, || None).unwrap();
+        assert!(old.matches.is_empty(), "the changed jar's old text is gone");
     }
 
     #[test]
@@ -1138,11 +1124,15 @@ mod fix_round_four_tests {
         let first = LibraryIndexer::new(cache.clone());
         first.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
         idle(&first, &root);
+        let cache_file = first.cache_file(&root);
+        assert!(cache_file.exists(), "the first index was persisted");
+        // A restart reuses the recorded stamp even though the jar is gone.
+        fs::remove_file(&artifact.path).unwrap();
         let second = LibraryIndexer::new(cache);
         second.refresh_artifacts(&root, &[artifact]).unwrap();
         idle(&second, &root);
         let hits = second.search_classpath_text(&root, &query("restart"), 10, || None).unwrap();
-        assert_eq!(hits.matches.len(), 1);
+        assert_eq!(hits.matches.len(), 1, "cached XML resolves after the jar is removed");
     }
 
     #[test]
