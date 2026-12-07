@@ -1057,3 +1057,96 @@ mod fix_round_three_tests {
         assert!(!file.exists(), "an unloaded default index is never persisted");
     }
 }
+
+#[cfg(test)]
+mod fix_round_four_tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{Duration, Instant, UNIX_EPOCH};
+
+    fn jar(dir: &Path, name: &str, entries: &[(&str, &str)]) -> BuildArtifact {
+        let path = dir.join(name);
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (name, text) in entries {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        let stamp =
+            format!("{}:{}", meta.modified().unwrap().duration_since(UNIX_EPOCH).unwrap().as_millis(), meta.len());
+        BuildArtifact { path: path.to_string_lossy().into_owned(), stamp }
+    }
+
+    fn query(text: &str) -> TextQuery {
+        TextQuery { pattern: text.into(), ..TextQuery::default() }
+    }
+
+    fn idle(indexer: &LibraryIndexer, root: &Path) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while indexer.inner.read().projects.get(root).is_some_and(|s| s.refresh.state == RefreshState::Running) {
+            assert!(Instant::now() < until, "refresh did not finish within 10s");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_unchanged_jar_is_reused_even_when_its_file_is_renamed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let a = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"alpha\"/>")]);
+        let b = jar(tmp.path(), "b.jar", &[("b.xml", "<mapper namespace=\"beta\"/>")]);
+        let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
+        indexer.refresh_artifacts(&root, &[a.clone(), b.clone()]).unwrap();
+        idle(&indexer, &root);
+        fs::rename(tmp.path().join("b.jar"), tmp.path().join("b.jar.moved")).unwrap();
+        let b_changed = jar(tmp.path(), "b.jar", &[("b.xml", "<mapper namespace=\"beta-new\"/>")]);
+        indexer.refresh_artifacts(&root, &[a, b_changed]).unwrap();
+        idle(&indexer, &root);
+        let hits = indexer.search_classpath_text(&root, &query("beta"), 10, || None).unwrap();
+        assert_eq!(hits.matches.len(), 1, "unchanged a.jar was reused from the cached index");
+    }
+
+    #[test]
+    fn a_restart_reuses_the_index_through_the_public_refresh_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("project");
+        fs::create_dir_all(&root).unwrap();
+        let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper namespace=\"restart\"/>")]);
+        let cache = root.join(".cache/plugins");
+        let first = LibraryIndexer::new(cache.clone());
+        first.refresh_artifacts(&root, &[artifact.clone()]).unwrap();
+        idle(&first, &root);
+        let second = LibraryIndexer::new(cache);
+        second.refresh_artifacts(&root, &[artifact]).unwrap();
+        idle(&second, &root);
+        let hits = second.search_classpath_text(&root, &query("restart"), 10, || None).unwrap();
+        assert_eq!(hits.matches.len(), 1);
+    }
+
+    #[test]
+    fn lru_evicts_unloaded_entries_and_persists_only_loaded_ones() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("library-index");
+        let indexer = LibraryIndexer::new(cache.clone());
+        let artifact = jar(tmp.path(), "a.jar", &[("a.xml", "<mapper/>")]);
+        let mut roots = Vec::new();
+        for i in 0..5 {
+            let root = tmp.path().join(format!("p{i}"));
+            fs::create_dir_all(&root).unwrap();
+            indexer.search_classpath_text(&root, &query("none"), 10, || None).unwrap();
+            roots.push(root);
+        }
+        assert!(indexer.inner.read().projects.len() <= MAX_PROJECTS, "LRU bounds even unloaded projects");
+        let file = cache.join(format!("{}.json", artifact_key(&roots[0].to_string_lossy())));
+        assert!(!file.exists(), "an unloaded default index is never persisted");
+        let loaded = tmp.path().join("loaded");
+        fs::create_dir_all(&loaded).unwrap();
+        indexer.refresh_artifacts(&loaded, &[artifact]).unwrap();
+        idle(&indexer, &loaded);
+        let loaded_file = cache.join(format!("{}.json", artifact_key(&loaded.to_string_lossy())));
+        assert!(loaded_file.exists());
+    }
+}
