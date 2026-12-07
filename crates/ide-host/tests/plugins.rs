@@ -8158,6 +8158,39 @@ fn artifact_entries_read_only_resolved_jars() {
     assert_eq!(f.host.info_of(id).unwrap().stats.crashes, 0);
 }
 
+/// `build.artifact-entries` uses the same trust and grant boundary as
+/// `build.artifacts`.
+#[test]
+fn artifact_entries_need_the_grant_and_a_trusted_project() {
+    let f = fixture(Limits::default());
+    let id = "test.build-graph";
+    f.install(&sample("build-graph"));
+    let jar = f.project.join("lib/mapper.jar");
+    mapper_jar(&jar);
+    f.workspace.artifacts.lock().push(ide_plugin::BuildArtifact { path: to_ipc(&jar), stamp: "1:2".into() });
+
+    // Without the grant the call is denied.
+    f.host.set_capability(id, "build.read", false).unwrap();
+    let err = f.host.run_command(id, "artifact-entries", Some("**/*.xml"), f.inv()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::PermissionDenied, "{err:?}");
+    assert!(err.message.contains("build.read"), "{err:?}");
+    f.host.set_capability(id, "build.read", true).unwrap();
+
+    // The jars are the ones the project resolved: not in an untrusted project.
+    let mut untrusted = TestWorkspace::new(&f.project);
+    Arc::get_mut(&mut untrusted).unwrap().trusted = false;
+    f.host.set_workspace(Some(untrusted));
+    let err = f.host.run_command(id, "artifact-entries", Some("**/*.xml"), f.inv()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::PermissionDenied, "{err:?}");
+    assert!(err.message.contains("trusted"), "{err:?}");
+    assert_eq!(f.host.info_of(id).unwrap().stats.crashes, 0);
+
+    // Trusted: the entries of the resolved jars are read.
+    f.host.set_workspace(Some(f.workspace.clone()));
+    let listed = f.run(id, "artifact-entries", Some("**/*.xml")).unwrap().unwrap();
+    assert_eq!(listed, format!("{} com/acme/UserMapper.xml <mapper/>", to_ipc(&jar)));
+}
+
 /// `build.search-classpath-text` uses the same trust and grant boundary as
 /// the other `build` calls.
 #[test]

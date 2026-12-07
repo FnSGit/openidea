@@ -462,16 +462,17 @@ The host keeps that index itself, so a plugin needs no `storage` and no
 
 - The XML entries of the resolved jars are scanned on a native background
   thread, per project, when the project syncs and when a jar changed. A query
-  never starts or waits for a scan: it reads the last completed index, so the
-  results are empty until the first scan finishes.
+  never waits for a scan: it reads the last completed index, so the results
+  are empty until the first scan finishes. It may schedule a refresh when a
+  jar's stamp changed, and answers with the index it has.
 - A jar whose stamp changed is scanned again; the others are reused. The
   finished index of a project is cached in the plugin cache directory
   (`<plugins>/.cache/library-index`), keyed by the project, so a restart reuses
   it. The cache holds the four most recently used projects (LRU) and is removed
   with the project when it closes.
-- The scan is bounded: at most 256 jars, 10,000 XML entries, 16 MiB per entry
-  and 32 MiB of text per project; a query returns at most 32 MiB of match text.
-  A failed refresh keeps the last valid index.
+- The scan is bounded: at most 256 jars, 10,000 XML entries per jar, 16 MiB per
+  entry and 32 MiB of text per project; a query returns at most 32 MiB of match
+  text. A failed refresh keeps the last valid index.
 
 See [Dependency jars (API 1.20)](#dependency-jars-api-120).
 
@@ -1272,8 +1273,8 @@ for entry in project.build_artifact_entries(&jars, "**/*Mapper.xml", 32)? {
   and at most 32 MiB of text over all of them.
 - `search_classpath_text` searches the XML entries of the resolved jars in the
   index the host keeps in the background (see [API 1.20](#api-120)): the
-  results are empty until the first scan of the project finishes, and a query
-  never waits for one.
+  results are empty until the first scan of the project finishes. A query
+  never waits for a scan; it may schedule a refresh when a jar's stamp changed.
 - The project must be trusted; otherwise the calls are `denied`.
 
 In tests, `MockHost::set_build_artifacts(artifacts)` and
