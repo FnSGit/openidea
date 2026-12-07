@@ -842,9 +842,9 @@ pub struct Navigator {
     mapper_paths: BTreeMap<String, BTreeMap<String, (Instant, Vec<String>)>>,
     /// project root → statement key → the repository methods naming it.
     repo_methods: BTreeMap<String, BTreeMap<String, (Instant, RepoMethods)>>,
-    /// The parsed XML of a file, by its path: the stamp says whether the
-    /// file changed since it was read, the use counter says which one to
-    /// drop when too many are kept.
+    /// The parsed XML of a file, by its path, for one provider call: the use
+    /// counter says which one to drop when too many are kept, and the next
+    /// call clears them because the editor buffer, not the disk, is the text.
     parsed_xml: BTreeMap<String, ParsedXml>,
     /// The use counter of the parsed XMLs.
     uses: u64,
