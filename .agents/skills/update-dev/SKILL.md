@@ -188,12 +188,14 @@ call pnpm dogfood:local
 proxy. First release build takes ~50 min; the installed app appears at
 `%LOCALAPPDATA%\openidea_dogfood\openidea_dogfood.exe`.
 
-Verify startup, then leave the app for the user:
+Verify startup through the installed copy, then leave the app for the user. The build leaves the same
+binary at `D:\DevelopSpace\Projects\openidea-dev\target\release\openidea.exe`; running that is not
+the installed entry, so check the process **Path**, not only its name:
 
 ```bat
 start "" "%LOCALAPPDATA%\openidea_dogfood\openidea_dogfood.exe"
 timeout /t 12 /nobreak >nul
-tasklist | findstr /i openidea_dogfood
+powershell -NoProfile -Command "Get-Process openidea* | Select-Object Id,Path | Format-List"
 ```
 
 Confirm in `%LOCALAPPDATA%\ai.l0ng.openidea\logs\openidea.<date>.log`: `MCP server on`, web server,
