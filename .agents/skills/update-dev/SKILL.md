@@ -202,6 +202,15 @@ Confirm in `%LOCALAPPDATA%\ai.l0ng.openidea\logs\openidea.<date>.log`: `MCP serv
 `first IPC`. Then delete the temporary `.cmd` files, logs and the bundle from
 `D:\DevelopSpace\Projects`.
 
+### Testing a code plugin in the dogfood build
+
+The dogfood build is a release build: it bundles no plugin, and `plugins/official` is only in the
+catalog of debug builds. Link the plugin under test instead — write
+`%APPDATA%\ai.l0ng.openidea\plugins\links.json` as `{"paths":["D:\\DevelopSpace\\Projects\\openidea-dev\\plugins\\official\\<id>"]}`
+and restart the app. A remote (WSL/SSH) project runs wasm on `openidea-server`, not on the desktop,
+so the plugin must match that server's API too: `pnpm dogfood:remote <host>` stages a server built
+from this checkout (the official server of the same app version cannot run a `^<new API>` plugin).
+
 ## 7. Cleanup
 
 ```bash
