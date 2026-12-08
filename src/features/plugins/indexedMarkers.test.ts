@@ -51,7 +51,6 @@ function pendingAssets() {
 it("puts a button on the marker's line that goes to its target", async () => {
   const { target } = setup();
   await vi.waitFor(() => expect(button()).not.toBeNull());
-  expect(button()!.title).toContain("Query.java:1");
   expect(button()!.getAttribute("aria-label")).toContain("Query.java:1");
   button()!.click();
   expect(calls.navigate).toHaveBeenCalledWith(target);
@@ -99,7 +98,7 @@ it("merges a line's targets and offers a chooser for several", async () => {
       [entry.path, { ...entry, markers: [...entry.markers, { ...entry.markers[0]!, targets: [target, other] }] }],
     ]),
   });
-  await vi.waitFor(() => expect(button()!.title).toContain("Other.java"));
+  await vi.waitFor(() => expect(button()!.getAttribute("aria-label")).toContain("Other.java"));
   expect(view!.dom.querySelectorAll(".cm-plugin-mapping-button")).toHaveLength(1);
   button()!.click();
   await vi.waitFor(() => expect(calls.popup).toHaveBeenCalled());
@@ -114,7 +113,7 @@ it("draws the declared icon and tooltip of the marker's key prefix", async () =>
     const { entry } = setup();
     await vi.waitFor(() => expect(button()).not.toBeNull());
     expect(button()!.querySelector("circle")).toBeNull();
-    expect(button()!.title).toBe("Query.java:1");
+    expect(button()!.getAttribute("aria-label")).toContain("Query.java:1");
     const plain = entry.markers[0]!;
     usePluginMarkers.setState({
       entries: new Map([
@@ -122,13 +121,12 @@ it("draws the declared icon and tooltip of the marker's key prefix", async () =>
       ]),
     });
     await vi.waitFor(() => expect(button()!.querySelector("circle")).not.toBeNull());
-    expect(button()!.title).toBe("Usages of this class\nQuery.java:1");
     expect(button()!.getAttribute("aria-label")).toContain("Usages of this class");
     usePluginMarkers.setState({
       entries: new Map([[entry.path, { ...entry, markers: [{ ...plain, icon: "unknown" }] }]]),
     });
     await vi.waitFor(() => expect(button()!.querySelector("circle")).toBeNull());
-    expect(button()!.title).toBe("Query.java:1");
+    expect(button()!.getAttribute("aria-label")).toContain("Query.java:1");
   } finally {
     remove();
   }
@@ -146,7 +144,7 @@ it("redraws when a marker icon declaration goes away", async () => {
   await vi.waitFor(() => expect(button()!.querySelector("circle")).not.toBeNull());
   remove();
   await vi.waitFor(() => expect(button()!.querySelector("circle")).toBeNull());
-  expect(button()!.title).toBe("Query.java:1");
+  expect(button()!.getAttribute("aria-label")).toContain("Query.java:1");
 });
 
 it.each(["edit", "remove", "replace", "dispose"])("drops pending icons after %s", async (change) => {
@@ -170,7 +168,7 @@ it.each(["edit", "remove", "replace", "dispose"])("drops pending icons after %s"
     await vi.advanceTimersByTimeAsync(0);
     expect(dispatch).not.toHaveBeenCalled();
     expect(button()?.querySelector("circle")).toBeFalsy();
-    if (change === "replace") expect(button()!.title).toBe("Query.java:1");
+    if (change === "replace") expect(button()!.getAttribute("aria-label")).toContain("Query.java:1");
     else expect(button()).toBeNull();
     if (change === "dispose") view = undefined;
   } finally {
@@ -243,12 +241,12 @@ it("merges two plugins on one line and uses the first declared icon with a plain
     await vi.waitFor(() => expect(button()!.querySelector("circle")).not.toBeNull());
     expect(view!.dom.querySelectorAll(".cm-plugin-mapping-button")).toHaveLength(1);
     expect(button()!.querySelector("rect, img")).toBeNull();
-    expect(button()!.title).toBe(`${tooltip}\nQuery.java:1\nOther.java:1`);
+    expect(button()!.getAttribute("aria-label")).toBe(`Go to mapping: ${tooltip}\nQuery.java:1\nOther.java:1`);
     button()!.click();
     await vi.waitFor(() => expect(calls.popup).toHaveBeenCalledOnce());
     removers[0]!();
     await vi.waitFor(() => expect(button()!.querySelector("rect")).not.toBeNull());
-    expect(button()!.title).toBe("Second\nQuery.java:1\nOther.java:1");
+    expect(button()!.getAttribute("aria-label")).toBe("Go to mapping: Second\nQuery.java:1\nOther.java:1");
   } finally {
     removers.forEach((remove) => remove());
   }

@@ -23,9 +23,8 @@ export function navigationButton(targets: Location[], icon: string, tooltip?: st
   button.type = "button";
   button.className = "cm-plugin-mapping-button";
   const places = targets.map((t) => `${t.path.split("/").pop()}:${t.range.start.line + 1}`);
-  button.title = (tooltip ? [tooltip, ...places] : places).join("\n");
-  button.setAttribute("aria-label", tx`Go to mapping: ${button.title}`);
   button.innerHTML = gutterIconMarkup(isIconName(icon) ? icon : "arrow-right") ?? "";
+  button.setAttribute("aria-label", tx`Go to mapping: ${(tooltip ? [tooltip, ...places] : places).join("\n")}`);
   button.onclick = (event) => {
     event.preventDefault();
     event.stopPropagation();
