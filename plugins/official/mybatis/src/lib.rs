@@ -1345,8 +1345,12 @@ impl Navigator {
         if missing.is_empty() {
             return out;
         }
-        // One search for the ids that are not known yet.
-        let pattern = missing.iter().map(|id| escape_pattern(id)).collect::<Vec<_>>().join("|");
+        // One search for the ids that are not known yet. The ids are matched
+        // only as statement-key literals (`".selectById"`, or `"id"` split
+        // from the dot): a call site of the same method names no statement and
+        // would make the search read every caller in a large project.
+        let alternation = missing.iter().map(|id| escape_pattern(id)).collect::<Vec<_>>().join("|");
+        let pattern = format!(r#"(?:\.|")(?:{alternation})""#);
         let query = TextQuery {
             pattern,
             regex: true,
@@ -1992,7 +1996,7 @@ mod tests {
             };
             if query.include.first().map(String::as_str) == Some("**/*.java") {
                 // The statement search: the Java files that spell the id.
-                let ids: Vec<String> = query.pattern.split('|').map(|id| id.replace('\\', "")).collect();
+                let ids = searched_ids(&query.pattern);
                 let mut matches = Vec::new();
                 for (java_path, java_text) in &java {
                     let line = java_text.lines().position(|l| ids.iter().any(|id| l.contains(id)));
@@ -2707,7 +2711,7 @@ mod tests {
                     .collect()
             } else {
                 // The statement search: the files that spell the id.
-                let ids: Vec<String> = query.pattern.split('|').map(|id| id.replace('\\', "")).collect();
+                let ids = searched_ids(&query.pattern);
                 files
                     .iter()
                     .copied()
@@ -2734,6 +2738,16 @@ mod tests {
     /// The column of `needle` in the line `line` of `text`.
     fn column(text: &str, line: u32, needle: &str) -> u32 {
         text.lines().nth(line as usize).and_then(|l| l.find(needle)).expect("the needle is there") as u32
+    }
+
+    /// The ids a statement-search pattern asks for, with its regex syntax
+    /// (`\.(?:id1|id2)"`) stripped.
+    fn searched_ids(pattern: &str) -> Vec<String> {
+        pattern
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|part| !part.is_empty())
+            .map(str::to_owned)
+            .collect()
     }
 
     /// The call on the repository jumps to the XML that holds the statement:
@@ -3059,7 +3073,7 @@ mod tests {
                     .collect()
             } else {
                 // The statement search: the files that spell the id.
-                let ids: Vec<String> = query.pattern.split('|').map(|id| id.replace('\\', "")).collect();
+                let ids = searched_ids(&query.pattern);
                 files
                     .iter()
                     .copied()
