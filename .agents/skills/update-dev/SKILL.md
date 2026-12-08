@@ -211,6 +211,18 @@ and restart the app. A remote (WSL/SSH) project runs wasm on `openidea-server`, 
 so the plugin must match that server's API too: `pnpm dogfood:remote <host>` stages a server built
 from this checkout (the official server of the same app version cannot run a `^<new API>` plugin).
 
+A **WSL target** (`wsl://<distro>/…`) is not an SSH host, so `pnpm dogfood:remote` cannot resolve
+it. Stage by hand instead: `cargo build --release --locked -p ide-host --bin openidea-server` in
+the WSL checkout, keep `openidea-server.release.bak` in
+`%LOCALAPPDATA%\ai.l0ng.openidea\server\<version>\linux-x86_64\`, replace `openidea-server` there,
+and install a copy at `~/.openidea/server/<version>/<blake3-16 of the binary>/openidea-server`.
+Restart the app and open the folder through its `\\wsl.localhost\<distro>\…` path (a `wsl://`
+argument is read as a relative path).
+
+A linked plugin still needs consent before it starts: with no grant it shows `NeedsConsent`, is not
+sent to the remote server, and produces no gutter markers. Approve it in Settings › Plugins (or
+seed its `{"kind":"path","value":"<dir>"}` entry in `<data>\plugins\grants.json` with `confirmed`).
+
 ## 7. Cleanup
 
 ```bash
