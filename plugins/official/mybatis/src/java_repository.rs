@@ -48,6 +48,8 @@ pub struct JavaMethod {
 pub struct JavaClass {
     /// The class's fully qualified name (`com.acme.OrderRepository`).
     pub name: Option<String>,
+    /// The class's own name and where it is written.
+    pub decl: Option<Named>,
     /// The imported simple names and their fully qualified names. A wildcard
     /// import names no simple name, so it is not in the map; it is read when
     /// a class name is resolved, and several of them leave that name
@@ -170,6 +172,8 @@ struct FileScan {
     /// The packages of the wildcard imports (`import a.b.*;`).
     wildcards: Vec<String>,
     class_name: Option<String>,
+    /// The token index of the primary type's name.
+    class_name_at: Option<usize>,
     /// The class body's braces, as token indices.
     body: Option<(usize, usize)>,
 }
@@ -177,6 +181,8 @@ struct FileScan {
 /// A type the file declares at its top level.
 struct TopType {
     name: String,
+    /// The token index of the name.
+    name_at: usize,
     /// The token indices of the type body's braces.
     body: (usize, usize),
     /// Whether the type is declared `public`.
@@ -185,8 +191,14 @@ struct TopType {
 
 /// The package, the imports and the primary type of the file.
 fn scan(toks: &[Tok]) -> FileScan {
-    let mut out =
-        FileScan { package: None, imports: BTreeMap::new(), wildcards: Vec::new(), class_name: None, body: None };
+    let mut out = FileScan {
+        package: None,
+        imports: BTreeMap::new(),
+        wildcards: Vec::new(),
+        class_name: None,
+        class_name_at: None,
+        body: None,
+    };
     let mut types: Vec<TopType> = Vec::new();
     let mut depth = 0usize;
     let mut i = 0;
@@ -229,7 +241,7 @@ fn scan(toks: &[Tok]) -> FileScan {
                 "class" | "interface" | "enum" | "record" => {
                     if let Some((name, open, close)) = class_of(toks, i) {
                         let is_public = is_public_type(toks, i);
-                        types.push(TopType { name, body: (open, close), is_public });
+                        types.push(TopType { name, name_at: i + 1, body: (open, close), is_public });
                         i = close + 1;
                         continue;
                     }
@@ -244,6 +256,7 @@ fn scan(toks: &[Tok]) -> FileScan {
     let primary = types.iter().find(|t| t.is_public).or_else(|| types.first());
     if let Some(primary) = primary {
         out.class_name = Some(primary.name.clone());
+        out.class_name_at = Some(primary.name_at);
         out.body = Some(primary.body);
     }
     out
@@ -995,6 +1008,10 @@ pub fn parse_class(text: &str) -> JavaClass {
         Some(pkg) => format!("{pkg}.{simple}"),
         None => simple,
     });
+    let decl = scan.class_name_at.map(|at| {
+        let tok = &toks[at];
+        Named { name: tok.text.clone(), range: Positions::new(text).range(tok.start, tok.end) }
+    });
     let mut methods: Vec<JavaMethod> = Vec::new();
     if let Some((open, close)) = scan.body {
         let mut positions = Positions::new(text);
@@ -1025,7 +1042,7 @@ pub fn parse_class(text: &str) -> JavaClass {
             methods.push(JavaMethod { name, body, statements });
         }
     }
-    JavaClass { name, imports: scan.imports, methods }
+    JavaClass { name, decl, imports: scan.imports, methods }
 }
 
 /// The types the file declares for each name, as they are written: a field
