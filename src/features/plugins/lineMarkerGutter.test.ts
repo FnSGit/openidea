@@ -100,6 +100,7 @@ it("renders ordinary and custom registered icons alongside legacy marker aliases
   const markers = view.dom.querySelectorAll(".cm-plugin-mapping-button");
   expect(markers).toHaveLength(3);
   expect([...markers].map((el) => el.getAttribute("aria-label"))).toEqual(["marker 0", "marker 1", "marker 2"]);
+  expect([...markers].map((el) => el.getAttribute("title"))).toEqual([null, null, null]);
   expect(markers[0]!.innerHTML).not.toBe(markers[1]!.innerHTML);
   expect(markers[2]!.querySelector("circle")).not.toBeNull();
 });

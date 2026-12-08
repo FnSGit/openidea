@@ -125,7 +125,6 @@ class PluginMarker extends GutterMarker {
     const tooltip = markerTooltip(this.placed.markers);
     const el = targets.length ? navigationButton(targets, this.placed.icon, tooltip) : document.createElement("span");
     el.className = `${styles.marker} cm-plugin-mapping-button`;
-    el.title = tooltip;
     el.setAttribute("aria-label", tooltip);
     el.innerHTML = gutterIconMarkup(this.placed.icon) ?? "";
     return el;
