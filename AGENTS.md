@@ -111,6 +111,8 @@ has the full checklist.
 Shared agent skills live in `.agents/skills/` (`.claude/skills/` links to them):
 `pr` prepares a pull request — checks to run, evidence for the kind of change, description;
 `verify` drives the running app through Tauri MCP and captures screenshot evidence.
+`update-dev` merges upstream `main` into `dev`, re-ports its plugin API additions and rebuilds the
+Windows dogfood app — the conflict and verification checklist for that sync.
 
 ## Commands
 
