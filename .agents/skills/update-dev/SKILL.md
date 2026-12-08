@@ -161,6 +161,17 @@ cd /d D:\DevelopSpace\Projects\openidea-dev
 "C:\Program Files\Git\cmd\git.exe" rev-parse --short HEAD   -- must print the merge commit
 ```
 
+When `D:\DevelopSpace\Projects\openidea-dev` already exists, skip the bundle. Its `origin` is the
+WSL checkout (`//wsl.localhost/Ubuntu2604/home/fengshuai/IDE/openidea`), so after the WSL side was
+fast-forwarded to the new dev tip:
+
+```bat
+@echo off
+cd /d D:\DevelopSpace\Projects\openidea-dev
+"C:\Program Files\Git\cmd\git.exe" fetch origin blunt/dev
+"C:\Program Files\Git\cmd\git.exe" merge --ff-only origin/blunt/dev
+```
+
 Build (Rust stable lives in `%USERPROFILE%\.cargo\bin`; proxy is `127.0.0.1:7890`):
 
 ```bat
