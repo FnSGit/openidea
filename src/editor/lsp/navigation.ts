@@ -235,6 +235,13 @@ function chooserWhere(root: string, path: string, line: number): string {
   return `${p === path ? tailPath(p) : p}:${line}`;
 }
 
+/** The first directory of a project-relative path: the module a file belongs to. */
+function moduleDir(root: string, path: string): string | null {
+  const rel = relativePath(root, path);
+  if (rel === path || !rel.includes("/")) return null;
+  return rel.slice(0, rel.indexOf("/"));
+}
+
 /**
  * The index's container for each server target (exact path+range match), keyed by
  * target index; misses (fresh edits, excluded folders, outside the project) fall
@@ -331,7 +338,11 @@ export async function locationItems(
 ): Promise<ListPopupItem[]> {
   const files = await readManyFileLines(locs.map((l) => l.path));
   const root = useProject.getState().project?.root ?? "";
-  const names = locs.map((l) => targetLabel(files.get(l.path)?.[l.range.start.line] ?? "", l.range.start.col));
+  const lines = locs.map((l) => files.get(l.path)?.[l.range.start.line] ?? "");
+  // A markup target (an XML mapper, say) has no symbol on the line: its name is the file's,
+  // not the attribute value the range starts at.
+  const markup = lines.map((line) => /^\s*</.test(line));
+  const names = lines.map((line, i) => (markup[i] ? null : targetLabel(line, locs[i]!.range.start.col)));
   const [indexed, interfaces] = await Promise.all([
     indexContainers(locs, names),
     markInterfaces ? interfaceFlags(locs) : Promise.resolve([] as boolean[]),
@@ -341,7 +352,9 @@ export async function locationItems(
     // Index symbols carry their container; server targets take the index's answer or the enclosing type.
     const indexSymbol = !!(l.kind && l.name);
     const label = indexSymbol ? l.name! : (l.name ?? names[i] ?? basename(l.path));
-    const container = indexSymbol ? l.container : (indexed.get(i) ?? enclosingType(files.get(l.path), l));
+    const container = indexSymbol
+      ? l.container
+      : (indexed.get(i) ?? enclosingType(files.get(l.path), l) ?? (markup[i] ? moduleDir(root, l.path) : null));
     return { l, where, label, container: container || null, indexSymbol, isInterface: interfaces[i] ?? false };
   });
   // Targets that all share one name (the implementations of a method) are told apart, and

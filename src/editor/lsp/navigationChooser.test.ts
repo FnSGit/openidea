@@ -309,4 +309,47 @@ describe("locationItems", () => {
     ]);
     expect(findSymbols).not.toHaveBeenCalled();
   });
+
+  it("names an XML target by its file, not the namespace value", async () => {
+    const line = '<mapper namespace="com.acme.Order">';
+    const path = "/p/order-batch/src/main/resources/mapper/OrderMapper.xml";
+    readManyFileLines.mockResolvedValue(new Map([[path, [line]]]));
+    project("/p");
+    const item = (
+      await locationItems([
+        {
+          path,
+          uri: null,
+          range: { start: { line: 0, col: line.indexOf("com") }, end: { line: 0, col: line.length } },
+        },
+      ])
+    )[0]!;
+    expect(item.label).toBe("OrderMapper.xml");
+    expect(item.target).toEqual({
+      container: "order-batch",
+      path: "order-batch/src/main/resources/mapper/OrderMapper.xml:1",
+    });
+  });
+
+  it("tells same-named XMLs of different modules apart by their module", async () => {
+    const line = '<mapper namespace="com.acme.Order">';
+    const paths = [
+      "/p/order-batch/src/main/resources/mapper/OrderMapper.xml",
+      "/p/order-business/src/main/resources/mapper/OrderMapper.xml",
+    ];
+    readManyFileLines.mockResolvedValue(new Map(paths.map((path) => [path, [line]])));
+    project("/p");
+    const items = await locationItems(
+      paths.map((path) => ({
+        path,
+        uri: null,
+        range: { start: { line: 0, col: line.indexOf("com") }, end: { line: 0, col: line.length } },
+      })),
+    );
+    expect(items.map((item) => item.label)).toEqual(["order-batch", "order-business"]);
+    expect(items.map((item) => item.target?.path)).toEqual([
+      "order-batch/src/main/resources/mapper/OrderMapper.xml:1",
+      "order-business/src/main/resources/mapper/OrderMapper.xml:1",
+    ]);
+  });
 });
