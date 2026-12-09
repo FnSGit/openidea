@@ -80,7 +80,6 @@ class BeanMarker extends GutterMarker {
     button.type = "button";
     button.className = styles.stubMarker ?? "";
     button.dataset.springBean = this.marker.direction;
-    button.title = this.tooltip;
     button.setAttribute("aria-label", this.tooltip);
     button.innerHTML = gutterIconMarkup(this.icon) ?? "";
     // Keep the caret where it was; the click navigates, so the icon also works from the keyboard.

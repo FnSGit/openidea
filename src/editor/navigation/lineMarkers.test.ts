@@ -930,9 +930,10 @@ describe("inheritance gutter", () => {
       await vi.advanceTimersByTimeAsync(500);
       const icons = [...view.dom.querySelectorAll<HTMLElement>(`.cm-openidea-lineMarker-${kind}`)];
       expect(icons).toHaveLength(2);
-      expect(icons[0]!.title).toContain("Target for build");
-      expect(icons[0]!.title).toContain("Target for self");
-      expect(icons[0]!.title).not.toContain("Target for later");
+      expect(icons[0]!.hasAttribute("title")).toBe(false);
+      expect(icons[0]!.getAttribute("aria-label")).toContain("Target for build");
+      expect(icons[0]!.getAttribute("aria-label")).toContain("Target for self");
+      expect(icons[0]!.getAttribute("aria-label")).not.toContain("Target for later");
       expect(icons[0]!.parentElement!.querySelector(`.cm-openidea-lineMarker-${otherKind}`)).not.toBeNull();
 
       fireEvent.mouseDown(icons[0]!, { button: 0 });
@@ -955,7 +956,7 @@ describe("inheritance gutter", () => {
       view.dispatch({ changes: { from: doc.line(1).to, to: doc.line(2).from, insert: " " } });
       const joined = view.dom.querySelectorAll<HTMLElement>(`.cm-openidea-lineMarker-${kind}`);
       expect(joined).toHaveLength(1);
-      expect(joined[0]!.title).toContain("Target for later");
+      expect(joined[0]!.getAttribute("aria-label")).toContain("Target for later");
     } finally {
       view.destroy();
       vi.useRealTimers();

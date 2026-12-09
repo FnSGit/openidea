@@ -775,7 +775,6 @@ class InheritanceMarker extends GutterMarker {
     const el = document.createElement("div");
     el.className = `${styles.marker} cm-openidea-lineMarker-${this.kind}`;
     el.dataset.kind = this.kind;
-    el.title = this.tooltip;
     el.setAttribute("role", "button");
     el.setAttribute("aria-label", this.tooltip);
     el.innerHTML = gutterIconMarkup(MARKER_ICONS[this.kind]) ?? "";

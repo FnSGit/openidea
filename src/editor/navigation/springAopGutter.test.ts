@@ -131,10 +131,11 @@ describe("spring AOP gutter", () => {
   }
 
   const buttons = () => [...view!.dom.querySelectorAll<HTMLButtonElement>("[data-spring-aop]")];
+  const label = (b: HTMLButtonElement) => b.getAttribute("aria-label") ?? "";
   const advisedButton = () => buttons().find((b) => b.dataset.springAop === "toAdvised")!;
   const button = (row: string) =>
     buttons().find((b) =>
-      b.title
+      label(b)
         .split("\n")
         .slice(1)
         .some((r) => r.startsWith(row)),
@@ -146,7 +147,8 @@ describe("spring AOP gutter", () => {
     await vi.waitFor(() => expect(buttons()).toHaveLength(3), { timeout: 2000 });
     expect(ipc.lspSpringAopMarkers).toHaveBeenCalledExactlyOnceWith(7, 1);
     expect(buttons().map((b) => b.dataset.springAop)).toEqual(["toAdvised", "toAdvice", "toAdvice"]);
-    expect(buttons().map((b) => b.title.split("\n")[0])).toEqual([
+    expect(buttons().some((b) => b.hasAttribute("title"))).toBe(false);
+    expect(buttons().map((b) => label(b).split("\n")[0])).toEqual([
       "Navigate to Advised Methods (2 found)",
       "Navigate to AOP Advices",
       "Navigate to AOP Advices",
@@ -287,17 +289,15 @@ describe("spring AOP gutter", () => {
     ipc.lspSpringAopMarkers.mockResolvedValue(answer(MARKERS));
     open();
     await vi.waitFor(() => expect(buttons()).toHaveLength(3), { timeout: 2000 });
-    expect(button("timed · TimingAspect.timed()").title).toBe(
+    expect(label(button("timed · TimingAspect.timed()"))).toBe(
       "Navigate to AOP Advices\ntimed · TimingAspect.timed() — Around advice\nbefore · AuditAspect.before() — Before advice · order 1",
     );
-    expect(button("sent · NotificationAspect.sent()").title).toBe(
+    expect(label(button("sent · NotificationAspect.sent()"))).toBe(
       "Navigate to AOP Advices\nsent · NotificationAspect.sent() — After advice · order 2",
     );
-    expect(advisedButton().title).toBe("Navigate to Advised Methods (2 found)");
+    expect(label(advisedButton())).toBe("Navigate to Advised Methods (2 found)");
     // The accessible name is the tooltip, so the icon works from the keyboard.
-    expect(button("timed · TimingAspect.timed()").getAttribute("aria-label")).toBe(
-      button("timed · TimingAspect.timed()").title,
-    );
+    expect(label(button("timed · TimingAspect.timed()"))).toBe(label(button("timed · TimingAspect.timed()")));
   });
 
   it("names the advised count in the current locale", async () => {
@@ -307,7 +307,7 @@ describe("spring AOP gutter", () => {
       ipc.lspSpringAopMarkers.mockResolvedValue(answer(MARKERS));
       open();
       await vi.waitFor(() => expect(buttons()).toHaveLength(3), { timeout: 2000 });
-      expect(advisedButton().title).toBe("导航到被通知的方法（找到 2 个）");
+      expect(label(advisedButton())).toBe("导航到被通知的方法（找到 2 个）");
     } finally {
       useI18n.setState({ locale: "en", texts: {} });
     }
@@ -320,7 +320,7 @@ describe("spring AOP gutter", () => {
       ipc.lspSpringAopMarkers.mockResolvedValue(answer([MARKERS[0]!]));
       open();
       await vi.waitFor(() => expect(buttons()).toHaveLength(1), { timeout: 2000 });
-      expect(buttons()[0]!.title).toBe(
+      expect(label(buttons()[0]!)).toBe(
         "Navigate to AOP Advices\ntimed · TimingAspect.timed() — Around advice\nbefore · AuditAspect.before() — 前置通知 · 顺序 1",
       );
       fireEvent.click(buttons()[0]!);

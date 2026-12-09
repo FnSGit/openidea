@@ -118,20 +118,22 @@ describe("spring bean gutter", () => {
   }
 
   const buttons = () => [...view!.dom.querySelectorAll<HTMLButtonElement>("[data-spring-bean]")];
-  const button = (name: string) => buttons().find((b) => b.title.includes(` ${name}\n`))!;
+  const label = (b: HTMLButtonElement) => b.getAttribute("aria-label") ?? "";
+  const button = (name: string) => buttons().find((b) => label(b).includes(` ${name}\n`))!;
 
   it("puts one icon on each injection point and bean, a line's icons in column order", async () => {
     ipc.lspSpringBeanMarkers.mockResolvedValue(answer(MARKERS));
     open();
     await vi.waitFor(() => expect(buttons()).toHaveLength(5), { timeout: 2000 });
     expect(ipc.lspSpringBeanMarkers).toHaveBeenCalledExactlyOnceWith(7, 1);
-    expect(buttons().map((b) => b.title.split("\n")[0])).toEqual([
+    expect(buttons().map((b) => label(b).split("\n")[0])).toEqual([
       "Navigate to the injection points of Checkout",
       "Navigate to the beans injected into channel",
       "Navigate to the beans injected into any",
       "Navigate to the beans injected into service",
       "Navigate to the beans injected into clock",
     ]);
+    expect(buttons().some((b) => b.hasAttribute("title"))).toBe(false);
     expect(buttons().map((b) => b.dataset.springBean)).toEqual([
       "toInjectionPoint",
       "toBean",
@@ -168,7 +170,7 @@ describe("spring bean gutter", () => {
     ipc.lspSpringBeanMarkers.mockResolvedValue(answer(MARKERS));
     open();
     await vi.waitFor(() => expect(buttons()).toHaveLength(5), { timeout: 2000 });
-    expect(button("any").title).toBe(
+    expect(label(button("any"))).toBe(
       "Navigate to the beans injected into any\nemail · EmailNotifier — candidate\nsms · SmsNotifier — candidate",
     );
     fireEvent.click(button("any"));
@@ -190,7 +192,7 @@ describe("spring bean gutter", () => {
     ipc.lspSpringBeanMarkers.mockResolvedValue(answer(MARKERS.filter((m) => m.name !== "channel")));
     refresh.listeners.forEach((l) => l());
     await vi.waitFor(() => expect(buttons()).toHaveLength(4), { timeout: 2000 });
-    expect(buttons().some((b) => b.title.includes("channel"))).toBe(false);
+    expect(buttons().some((b) => label(b).includes("channel"))).toBe(false);
     // No source any more (another server took over): no icons.
     ipc.lspSpringBeanMarkers.mockResolvedValue(answer(null));
     refresh.listeners.forEach((l) => l());
