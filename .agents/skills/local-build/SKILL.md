@@ -157,6 +157,45 @@ MCP error -32001: this folder isn't open in OpenIDEA and isn't served in the bac
 两条解法：在 IDE 里打开该项目（窗口内即服务），或把它加入 `~/Library/Application Support/ai.l0ng.openidea/project-trust.json`
 的 `projects`（`locations` 是「整目录信任」）。信任文件同样只在启动时读，改完重启 app。
 
+### 5.5 语言服务器的安装：MCP 没有这个能力
+
+64 个 MCP 工具里**没有**任何安装/下载类工具（`crates/ide-host/src/mcp/mod.rs` 的 `tools()` 只有
+files/search/editors/check/debug/symbols/edit/run/vcs/http/database/devcontainer/automations）。
+`check_files` 报的 `status: missing` 只能告诉你缺什么，装不了。三条真实路径：
+
+1. **IDE 内一键安装**（推荐）：`check_files` 报 missing 时 IDE 会弹「X is not installed — Install」通知
+   （`src/features/tools/missing.ts`），或 Settings › Languages & Frameworks › Language Servers 里点 Install。
+   它调 `tools_install` → `ide_tools::Tools::install`，装进 `<app-data>/tools`
+   （npm 工具落在 `tools/node_modules/.bin`，release 工具落在 `tools/<name>/bin`），
+   装完自动 `lsp_restart_named`，**不用重启 app**。
+2. **手工照抄同一条 npm 命令**（无 GUI 时）。`install_npm` 的实际命令是
+   `npm install --no-fund --no-audit --prefix <app-data>/tools <pkg>@latest`，并保证那里有
+   `package.json`：
+
+   ```bash
+   T="$HOME/Library/Application Support/ai.l0ng.openidea/tools"
+   test -f "$T/package.json" || printf '{\n  "name": "openidea-tools",\n  "private": true\n}\n' > "$T/package.json"
+   (cd "$T" && npm install --no-fund --no-audit --prefix "$PWD" @vtsls/language-server@latest oxlint@latest)
+   "$T/node_modules/.bin/vtsls" --version      # 0.3.0 = 装好了
+   ```
+
+   然后**重启 app**：`tools_bin_dirs()` 在启动时进 PATH（`ide_tools::extend_process_path`），
+   手工装的文件没有触发 `reconfigure_servers`，实测重启前 `check_files` 仍报 missing。
+
+3. **系统级安装**（`npm i -g …`、`brew install`）：只在 `languages/*.toml` 的 `install-hint` 里作为提示，
+   走的是 app 启动时从登录 shell 读来的 PATH；改了 PATH 要重启 app（PATH 有缓存，
+   `crates/ide-host/src/shell_env.rs`）。
+
+TypeScript/Lint 项目要一起装两个，因为 `languages/typescript.toml` 与 `languages/javascript.toml`
+把 `oxlint` 也声明成 language server：
+
+```bash
+(cd "$T" && npm install --no-fund --no-audit --prefix "$PWD" @vtsls/language-server@latest oxlint@latest)
+```
+
+验证判据：`check_files` 里这两个 server 从 `{"status":"missing","checked":false}` 变成
+`{"status":"ready","checked":true}`；大项目首次分析可能仍是 `"incomplete": true`（还在索引），加大 `timeout` 再看。
+
 ## 6. 自动更新不会再把你拉回官方版
 
 `scripts/dogfood.ts` 的 `dogfoodTauriConfig` 把 `plugins.updater.endpoints` 置空、
@@ -178,3 +217,4 @@ open -a /Applications/OpenIDEA.app                 # 回到官方发版
 - 构建日志落在 `.build-logs/`，别把 `*.log` 单独 add 进提交。
 - `settings.toml` 的 `mcpServer` 段由旧版本写入不会自动消失：回到官方 0.1.57 时它同样开着 MCP server，端口会被它占用。
 - `omp mcp list` 的 `connected N tools` 是**子进程真实握手**的结果；只改配置不重启会话时，当前会话看到的仍是旧列表。
+- `check_files` 的 `status: incomplete` 是「等超时了还在分析」，不是失败；`serverUnavailable` 才是没 server，按 5.5 装。
