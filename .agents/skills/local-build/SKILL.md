@@ -179,7 +179,7 @@ files/search/editors/check/debug/symbols/edit/run/vcs/http/database/devcontainer
    "$T/node_modules/.bin/vtsls" --version      # 0.3.0 = 装好了
    ```
 
-   然后**重启 app**（或点 ServerStatus 里那个「Check for X again」，同样走 `lsp_restart_named`）。
+   然后**重启 app**（或点 ServerStatus 里那个「Check for X again」，走 `lsp_restart`，同样重解析二进制）。
    PATH 不是原因：`extend_process_path` 启动时就把 `tools/node_modules/.bin`、`tools/*/bin`
    全部加进去，**目录不存在也加**。过期的是 server 的 `Missing` 状态，只在启动/重启时重解析。
    实测（dockerfile-language-server）：装完不重启仍 `missing`，重启后 `ready`。
