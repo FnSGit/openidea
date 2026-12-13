@@ -112,7 +112,9 @@ Shared agent skills live in `.agents/skills/` (`.claude/skills/` links to them):
 `pr` prepares a pull request — checks to run, evidence for the kind of change, description;
 `verify` drives the running app through Tauri MCP and captures screenshot evidence.
 `update-dev` merges upstream `main` into `dev`, re-ports its plugin API additions and rebuilds the
-Windows dogfood app — the conflict and verification checklist for that sync.
+Windows dogfood app — the conflict and verification checklist for that sync;
+`local-build` builds this checkout's branch and installs it over the everyday app on macOS
+(`/Applications/openidea_dogfood.app`), leaving the release bundle for rollback.
 
 ## Commands
 
@@ -177,7 +179,7 @@ Run what CI runs for the parts you touched:
 
 Several worktrees can be developed and run side by side.
 
-- Create one per task: `git worktree add ../<name> -b <branch> origin/main`, then
+- Create one per task: `git worktree add ../<name> -b <branch> upstream/main`, then
   `pnpm install` in it.
 - Launch with `pnpm tauri dev` / `pnpm dev:app`, not the raw `pnpm exec tauri dev` CLI. The
   wrapper starts Vite on a worktree-derived port (advancing if occupied), passes its actual
