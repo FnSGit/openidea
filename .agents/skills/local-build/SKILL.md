@@ -179,8 +179,10 @@ files/search/editors/check/debug/symbols/edit/run/vcs/http/database/devcontainer
    "$T/node_modules/.bin/vtsls" --version      # 0.3.0 = 装好了
    ```
 
-   然后**重启 app**：`tools_bin_dirs()` 在启动时进 PATH（`ide_tools::extend_process_path`），
-   手工装的文件没有触发 `reconfigure_servers`，实测重启前 `check_files` 仍报 missing。
+   然后**重启 app**（或点 ServerStatus 里那个「Check for X again」，同样走 `lsp_restart_named`）。
+   PATH 不是原因：`extend_process_path` 启动时就把 `tools/node_modules/.bin`、`tools/*/bin`
+   全部加进去，**目录不存在也加**。过期的是 server 的 `Missing` 状态，只在启动/重启时重解析。
+   实测（dockerfile-language-server）：装完不重启仍 `missing`，重启后 `ready`。
 
 3. **系统级安装**（`npm i -g …`、`brew install`）：只在 `languages/*.toml` 的 `install-hint` 里作为提示，
    走的是 app 启动时从登录 shell 读来的 PATH；改了 PATH 要重启 app（PATH 有缓存，
@@ -195,6 +197,9 @@ TypeScript/Lint 项目要一起装两个，因为 `languages/typescript.toml` �
 
 验证判据：`check_files` 里这两个 server 从 `{"status":"missing","checked":false}` 变成
 `{"status":"ready","checked":true}`；大项目首次分析可能仍是 `"incomplete": true`（还在索引），加大 `timeout` 再看。
+
+完整的安装 / 排错参考（85 个注册表条目、`typescript@6` 依赖、root-marker 陷阱、非 OpenIDEA 场景）
+在用户级 skill `openidea-lsp-install`（`~/.agents/skills/openidea-lsp-install`）。
 
 ## 6. 自动更新不会再把你拉回官方版
 
