@@ -113,8 +113,9 @@ Shared agent skills live in `.agents/skills/` (`.claude/skills/` links to them):
 `verify` drives the running app through Tauri MCP and captures screenshot evidence.
 `update-dev` merges upstream `main` into `dev`, re-ports its plugin API additions and rebuilds the
 Windows dogfood app — the conflict and verification checklist for that sync;
-`local-build` builds this checkout's branch and installs it over the everyday app on macOS
-(`/Applications/openidea_dogfood.app`), leaving the release bundle for rollback.
+`local-build` builds this checkout's branch, installs it over the everyday app on macOS
+(`/Applications/openidea_dogfood.app`) leaving the release bundle for rollback, and turns on the
+built-in MCP server plus its registration for agents.
 
 ## Commands
 
@@ -124,6 +125,10 @@ Windows dogfood app — the conflict and verification checklist for that sync;
   `pnpm dev:app` also enables the global Tauri API. `pnpm dev:status` reports
   this worktree's running MCP bridges and actual ports.
 - `pnpm build` — typecheck + bundle frontend.
+- The built-in MCP server is off until Settings › Agents › MCP Server turns it on (`[mcpServer]
+  enabled = true` in `~/Library/Application Support/ai.l0ng.openidea/settings.toml`, app restart
+  required). `openidea --mcp-stdio` relays JSON-RPC to it for clients that start a process.
+  `.agents/skills/local-build` has the port, discovery file and trust checks.
 - `pnpm dogfood:local [--build-only]` (or `mise run dogfood:local`) — build and locally install the grey-icon dogfood desktop app sharing release settings and data.
 - `pnpm dogfood:remote <remote_name> [--restart | --no-restart] [--clean]` (or `mise run dogfood:remote <remote_name>`) — sync backend sources to a host from **Tools › SSH Configurations**, build `openidea-server`, and stage it for Remote Development.
 - `pnpm dogfood:servers [all | x86_64 | aarch64]` (or `mise run dogfood:servers ...`) — cross-build and locally stage Linux `openidea-server` binaries with Zig.

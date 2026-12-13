@@ -92,12 +92,77 @@ osascript -e 'tell application "System Events" to get count of windows of (every
 通过判据：进程 Path 指向 `/Applications/openidea_dogfood.app/Contents/MacOS/openidea`，日志有
 `startup: first IPC`，窗口数 ≥ 1。
 
-## 5. 自动更新不会再把你拉回官方版
+## 5. 装上 IDE 的 MCP server（agent 能直接读 IDE 的项目视图）
+
+IDE 内建 MCP server 默认**关闭**（`McpServerSettings::default().enabled == false`，`crates/ide-core/src/settings.rs`），
+所以新装的本地版必须显式打开，否则 agent 拿不到 `read_file` / `search_symbol` / `find_references` 等 64 个工具。
+
+### 5.1 启用，并让后台项目生效
+
+全局配置文件：`~/Library/Application Support/ai.l0ng.openidea/settings.toml`（`SettingsStore` 的 global 层）。
+`mcpServer` 是 **user-only** 键（`USER_ONLY` 在 `crates/ide-workspace/src/settings.rs`），写进项目的
+`.openidea/settings.toml` 会被整层忽略。改文件后**必须重启 app**：设置文件没有 watcher，只有 app 内改设置才会热应用。
+
+```bash
+osascript -e 'quit app id "ai.l0ng.openidea"'     # 先退出（单实例）
+cat >> ~/Library/Application\ Support/ai.l0ng.openidea/settings.toml <<'EOF'
+
+[mcpServer]
+enabled = true
+backgroundProjects = "trusted"    # off | trusted | listed
+EOF
+open -a /Applications/openidea_dogfood.app
+```
+
+`backgroundProjects = "trusted"` 让没开窗口的**受信**目录也能被服务（`crates/ide-host/src/mcp/background/policy.rs`）：
+受信项目、`recent.json` 里的项目、受信 location 下的带项目标记目录。`off` 只服务窗口里打开的项目。
+
+### 5.2 验证服务在跑
+
+```bash
+cat ~/Library/Application\ Support/ai.l0ng.openidea/mcp/server.json   # address/port/token/pid/version
+lsof -nP -iTCP:26371 -sTCP:LISTEN                                     # 固定端口，默认 26371
+tail -3 ~/Library/Logs/ai.l0ng.openidea/openidea.$(date +%F).log      # ide_mcp::server: MCP server on 127.0.0.1:26371
+```
+
+### 5.3 注册给 agent（omp）
+
+`~/.omp/agent/mcp.json` 由 `omp-config` 仓库托管，**不要手改**（`scripts/sync.sh` 会覆盖）。
+本机专属条目写机器层覆盖：`~/IDE/ai-agent/omp-config/machine/mac/mcp.json`（`agent/mcp.json` 的完整副本 + 本机条目），
+然后 `bash scripts/sync.sh`。条目用 stdio（免 token，跟着 app 生命周期）：
+
+```json
+"openidea": {
+  "type": "stdio",
+  "command": "/Applications/openidea_dogfood.app/Contents/MacOS/openidea",
+  "args": ["--mcp-stdio"]
+}
+```
+
+`--mcp-stdio`（`ide_mcp::STDIO_FLAG`）走 `src-tauri/src/lib.rs` 的 bridge：它从 discovery 文件找运行中的 app 并转发 JSON-RPC，
+所以 app 没跑时会报 `-32001 … MCP server is not running`。传 `--project <path>` 可固定项目（`stdio_command()` 的形态），
+不传则每次调用必须带 `projectPath`。
+
+验证：`omp mcp list` 应显示 `openidea … stdio connected 64 tools`；当前会话要**重启**才加载新配置
+（或用 `o2ctl mcp mount openidea -- <command> --mcp-stdio` 临时挂载，本会话就是这么验的）。
+
+### 5.4 「不是打开的项目」＝ 信任问题
+
+对一个既没开窗口、也不在受信范围的目录调用工具，会返回：
+
+```
+MCP error -32001: this folder isn't open in OpenIDEA and isn't served in the background …
+```
+
+两条解法：在 IDE 里打开该项目（窗口内即服务），或把它加入 `~/Library/Application Support/ai.l0ng.openidea/project-trust.json`
+的 `projects`（`locations` 是「整目录信任」）。信任文件同样只在启动时读，改完重启 app。
+
+## 6. 自动更新不会再把你拉回官方版
 
 `scripts/dogfood.ts` 的 `dogfoodTauriConfig` 把 `plugins.updater.endpoints` 置空、
 `createUpdaterArtifacts: false`：dogfood 包不会自动更新。要拿上游新版本，走 `update-dev` skill 合并后重跑本流程。
 
-## 6. 回滚
+## 7. 回滚
 
 ```bash
 osascript -e 'quit app id "ai.l0ng.openidea"'      # 或手动退出
@@ -111,3 +176,5 @@ open -a /Applications/OpenIDEA.app                 # 回到官方发版
 - `open -a` 后立刻 `pgrep` 会抓不到进程；给 10–15 秒。
 - 只改前端时不必重跑本流程，`pnpm tauri dev`（worktree 隔离身份）更快；本流程用于「装成日常入口」。
 - 构建日志落在 `.build-logs/`，别把 `*.log` 单独 add 进提交。
+- `settings.toml` 的 `mcpServer` 段由旧版本写入不会自动消失：回到官方 0.1.57 时它同样开着 MCP server，端口会被它占用。
+- `omp mcp list` 的 `connected N tools` 是**子进程真实握手**的结果；只改配置不重启会话时，当前会话看到的仍是旧列表。
