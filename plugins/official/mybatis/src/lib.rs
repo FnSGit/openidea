@@ -1086,18 +1086,40 @@ impl Navigator {
 
     /// The project's XML files whose `<mapper>` names `namespace`, with the
     /// namespace's range in each.
+    ///
+    /// The mapper of an entity is named after it (`T07LablInfoMapper_ext.xml`),
+    /// so the file index answers by name: a text search here would read every
+    /// XML of every open project, and the first answer for a class of a
+    /// dependency jar — outside all of them — outlasts an editor call.
     fn namespace_xmls(project: &Project, namespace: &str) -> Vec<(String, Range)> {
-        let Ok(found) = project.search_text(&namespace_query(namespace), MAX_MAPPERS) else { return Vec::new() };
+        let simple = namespace.rsplit('.').next().unwrap_or(namespace);
+        if simple.is_empty() {
+            return Vec::new();
+        }
         let mut out: Vec<(String, Range)> = Vec::new();
-        for m in found.matches {
-            let path = m.location.path;
-            if out.iter().any(|(seen, _)| *seen == path) {
-                continue;
+        if let Ok(paths) = project.find_files(&format!("**/*{simple}*.xml"), MAX_MAPPERS) {
+            for path in paths {
+                if out.iter().any(|(seen, _)| *seen == path) {
+                    continue;
+                }
+                let Ok(text) = project.read_file(&path) else { continue };
+                let Some(ns) = parse_xml(&text).namespace else { continue };
+                if ns.name == namespace {
+                    out.push((path, ns.range));
+                }
             }
-            let Ok(text) = project.read_file(&path) else { continue };
-            let Some(ns) = parse_xml(&text).namespace else { continue };
-            if ns.name == namespace {
-                out.push((path, ns.range));
+        }
+        // A class of a dependency jar is mapped by an XML in that jar: the
+        // host's index of the jars' text answers, where the file system holds
+        // no such file. The pattern is the escaped name, so a match is the
+        // namespace itself; its range is where the target lands.
+        if let Ok(found) = project.search_classpath_text(&namespace_query(namespace), MAX_MAPPERS) {
+            for m in found.matches {
+                let path = m.location.path;
+                if out.iter().any(|(seen, _)| *seen == path) {
+                    continue;
+                }
+                out.push((path, m.location.range));
             }
         }
         out
@@ -3771,30 +3793,19 @@ mod tests {
     fn an_entity_class_finds_the_xmls_naming_it() {
         const ENTITY: &str = "package com.acme;\n\n@Data\npublic class Order {\n    private Long id;\n}\n";
         const ENTITY_XML: &str = "<mapper namespace=\"com.acme.Order\">\n  <select id=\"findById\">select 1</select>\n</mapper>\n";
+        const OTHER_XML: &str = "<mapper namespace=\"com.acme.OrderDto\">\n  <select id=\"findById\">select 1</select>\n</mapper>\n";
         let host = MockHost::install();
         host.add_file("src/main/java/com/acme/Order.java", ENTITY);
         host.add_file("src/main/resources/mapper/OrderMapper.xml", ENTITY_XML);
         host.add_file("src/main/resources/mapper/OrderMapper2.xml", ENTITY_XML);
+        // Named after the class, but the namespace is another type's.
+        host.add_file("src/main/resources/mapper/OrderDtoMapper.xml", OTHER_XML);
         host.add_file("pom.xml", "<project/>");
-        host.on_search(|query, _| {
-            let mut matches = Vec::new();
-            if query.include.first().map(String::as_str) == Some("**/*.xml") {
-                for path in ["/project/src/main/resources/mapper/OrderMapper.xml", "/project/src/main/resources/mapper/OrderMapper2.xml"] {
-                    matches.push(TextMatch {
-                        location: Location {
-                            path: path.into(),
-                            range: Range::new(Position::new(0, 0), Position::new(0, 0)),
-                        },
-                        line: String::new(),
-                    });
-                }
-            }
-            Ok(TextSearch { matches, limit_hit: false })
-        });
         let mut n = Navigator::default();
         let java = doc("/project/src/main/java/com/acme/Order.java", "java", ENTITY);
         let markers = n.line_markers(&java);
-        let tooltips: Vec<&str> = markers.iter().map(|m| m.tooltip.as_str()).collect();
+        let mut tooltips: Vec<&str> = markers.iter().map(|m| m.tooltip.as_str()).collect();
+        tooltips.sort();
         assert_eq!(tooltips, ["Go to OrderMapper.xml", "Go to OrderMapper2.xml"], "{markers:?}");
         assert_eq!(markers[0].line, 3, "the class declaration");
         // The class of a dependency jar: the open project answers for it.
