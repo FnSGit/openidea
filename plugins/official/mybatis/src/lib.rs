@@ -1126,6 +1126,12 @@ impl Navigator {
         // host's index of the jars' text answers, where the file system holds
         // no such file. The pattern is the escaped name, so a match is the
         // namespace itself; its range is where the target lands.
+        // namespace itself; its range is where the target lands. An XML of
+        // the project itself already answers, and the index is not asked
+        // then: its first query in a session loads the jar index.
+        if !out.is_empty() {
+            return out;
+        }
         if let Ok(found) = project.search_classpath_text(&namespace_query(namespace), MAX_MAPPERS) {
             for m in found.matches {
                 let path = m.location.path;
@@ -3801,6 +3807,26 @@ mod tests {
             "/project/src/main/resources/mapper/UserMapper.xml",
             "the canonical file is the first candidate"
         );
+    }
+
+    /// An XML of the project answers on its own: the index of the jars is
+    /// not asked, as its first query in a session loads that index.
+    #[test]
+    fn an_xml_of_the_project_does_not_ask_the_jar_index() {
+        const ENTITY: &str = "package com.acme;\n\n@Data\npublic class Order {\n    private Long id;\n}\n";
+        let host = MockHost::install();
+        host.add_file("pom.xml", "<project/>");
+        host.add_file("src/main/resources/mapper/OrderMapper.xml", "<mapper namespace=\"com.acme.Order\"/>");
+        let saw = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = saw.clone();
+        host.on_classpath_search(move |_, _| {
+            counted.set(counted.get() + 1);
+            Ok(TextSearch::default())
+        });
+        let mut n = Navigator::default();
+        let java = doc("/project/src/main/java/com/acme/Order.java", "java", ENTITY);
+        assert_eq!(n.line_markers(&java).len(), 1);
+        assert_eq!(saw.get(), 0, "the project's XML answered");
     }
 
     /// An empty answer of a class is asked again: the index of the jars may
