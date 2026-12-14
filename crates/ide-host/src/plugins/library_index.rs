@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 const MAX_ARTIFACTS: usize = 256;
 const MAX_ENTRIES: usize = 10_000;
@@ -21,6 +22,9 @@ const MAX_RESULT_BYTES: usize = 32 << 20;
 const MAX_LINE_CHARS: usize = 4096;
 const CACHE_VERSION: u32 = 2;
 const MAX_PROJECTS: usize = 4;
+/// How long a project's jar index serves queries before a new dependency
+/// analysis may look for changes.
+const REFRESH_AFTER: Duration = Duration::from_secs(60);
 
 fn artifact_key(path: &str) -> String {
     blake3::hash(path.as_bytes()).to_hex().to_string()
@@ -87,6 +91,9 @@ struct ProjectState {
 
 struct Inner {
     projects: BTreeMap<PathBuf, ProjectState>,
+    /// When the plugins last asked for a refresh of each project's jars: the
+    /// dependency analysis behind it is too slow to run on a provider call.
+    refreshed_at: BTreeMap<PathBuf, Instant>,
     cache_dir: PathBuf,
     next_generation: u64,
     next_used: u64,
@@ -106,6 +113,7 @@ impl LibraryIndexer {
         Self {
             inner: Arc::new(RwLock::new(Inner {
                 projects: BTreeMap::new(),
+                refreshed_at: BTreeMap::new(),
                 cache_dir,
                 next_generation: 1,
                 next_used: 1,
@@ -297,27 +305,32 @@ impl LibraryIndexer {
         Some(index)
     }
 
-    /// Searches the last completed snapshot; a stamp change schedules refresh
-    /// but the current snapshot is returned immediately.
-    pub fn search_classpath_text(
-        &self,
-        root: &Path,
-        query: &TextQuery,
-        limit: u32,
-        current_artifacts: impl FnOnce() -> Option<Vec<BuildArtifact>>,
-    ) -> Result<TextSearch, HostError> {
+    /// Searches the last completed snapshot. Resolving the project's jars to
+    /// keep it fresh is the caller's business, off the query path: that
+    /// analysis outlasts a provider call.
+    pub fn search_classpath_text(&self, root: &Path, query: &TextQuery, limit: u32) -> Result<TextSearch, HostError> {
         if limit == 0 {
             return Ok(TextSearch::default());
         }
         let matcher = Matcher::new(query)?;
         let index = self.snapshot(root).unwrap_or_default();
         let (matches, hit) = match_index(&index, &matcher, limit);
-        if let Some(artifacts) = current_artifacts()
-            && self.stamps_changed(root, &artifacts)
-        {
-            let _ = self.refresh_artifacts(root, &artifacts);
-        }
         Ok(TextSearch { matches, limit_hit: hit })
+    }
+
+    /// Whether a refresh of `root` may be computed now: once per
+    /// `REFRESH_AFTER`. The caller then resolves the artifacts and calls
+    /// [`Self::refresh_artifacts`] in the background.
+    pub fn take_refresh_slot(&self, root: &Path) -> bool {
+        let mut inner = self.inner.write();
+        let now = Instant::now();
+        match inner.refreshed_at.get(root) {
+            Some(at) if at.elapsed() < REFRESH_AFTER => false,
+            _ => {
+                inner.refreshed_at.insert(root.to_path_buf(), now);
+                true
+            }
+        }
     }
 
     /// A project closed: drop its in-memory index and cache file.
@@ -371,12 +384,6 @@ impl LibraryIndexer {
                 let _ = write_index(&file, &index);
             }
         });
-    }
-
-    fn stamps_changed(&self, root: &Path, artifacts: &[BuildArtifact]) -> bool {
-        let current: Vec<ArtifactStamp> =
-            artifacts.iter().map(|a| ArtifactStamp { path: a.path.clone(), stamp: a.stamp.clone() }).collect();
-        self.inner.read().projects.get(root).is_some_and(|s| s.requested != current)
     }
 }
 
@@ -643,7 +650,7 @@ mod tests {
 
         // A query made while the scanner is blocked returns at once, empty.
         let started = Instant::now();
-        let pending = indexer.search_classpath_text(&root, &query("com.acme.UserMapper"), 10, || None).unwrap();
+        let pending = indexer.search_classpath_text(&root, &query("com.acme.UserMapper"), 10).unwrap();
         assert!(pending.matches.is_empty());
         assert!(started.elapsed() < Duration::from_millis(500), "query waited for the background scan");
 
@@ -651,7 +658,7 @@ mod tests {
         gate.1.notify_one();
         wait_until(&indexer, &root, false);
 
-        let found = indexer.search_classpath_text(&root, &query("com.acme.UserMapper"), 10, || None).unwrap();
+        let found = indexer.search_classpath_text(&root, &query("com.acme.UserMapper"), 10).unwrap();
         assert_eq!(found.matches.len(), 1);
         assert_eq!(
             found.matches[0].location.path,
@@ -673,7 +680,7 @@ mod tests {
             BuildArtifact { path: tmp.path().join("missing.jar").to_string_lossy().into_owned(), stamp: "9:9".into() };
         indexer.refresh_artifacts(&root, &[missing]).unwrap();
         wait_until(&indexer, &root, false);
-        let found = indexer.search_classpath_text(&root, &query("good"), 10, || None).unwrap();
+        let found = indexer.search_classpath_text(&root, &query("good"), 10).unwrap();
         assert_eq!(found.matches.len(), 1);
     }
 
@@ -688,7 +695,7 @@ mod tests {
         first.refresh_artifacts(&root, std::slice::from_ref(&artifact)).unwrap();
         wait_until(&first, &root, false);
         let second = LibraryIndexer::new(cache);
-        let pending = second.search_classpath_text(&root, &query("cached"), 10, || None).unwrap();
+        let pending = second.search_classpath_text(&root, &query("cached"), 10).unwrap();
         assert!(pending.matches.is_empty(), "the first query does not block on a disk load");
         let cache_file = second.cache_file(&root);
         let previous = second.snapshot(&root);
@@ -705,12 +712,12 @@ mod tests {
             1,
             cache_file,
         );
-        let found = second.search_classpath_text(&root, &query("cached"), 10, || None).unwrap();
+        let found = second.search_classpath_text(&root, &query("cached"), 10).unwrap();
         assert_eq!(found.matches.len(), 1);
     }
 
     #[test]
-    fn a_changed_artifact_stamp_refreshes_on_query_without_blocking_it() {
+    fn a_background_refresh_does_not_block_a_query() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("project");
         fs::create_dir_all(&root).unwrap();
@@ -719,13 +726,14 @@ mod tests {
         indexer.refresh_artifacts(&root, std::slice::from_ref(&old)).unwrap();
         wait_until(&indexer, &root, false);
 
-        // Replace the jar with new XML but keep the old stamp in the index;
-        // the next query supplies the fresh stamp and starts a background scan.
+        // The caller resolved fresh artifacts and started the scan: queries keep
+        // serving the completed snapshot until it lands.
         let new = jar(tmp.path(), "mapper.jar", &[("a.xml", "<mapper namespace=\"new\"/>")]);
         let gate = Arc::new((StdMutex::new(false), Condvar::new()));
         indexer.inner.write().read_gate = Some(gate.clone());
+        indexer.refresh_artifacts(&root, std::slice::from_ref(&new)).unwrap();
         let started = Instant::now();
-        let pending = indexer.search_classpath_text(&root, &query("old"), 10, || Some(vec![new.clone()])).unwrap();
+        let pending = indexer.search_classpath_text(&root, &query("old"), 10).unwrap();
         assert!(started.elapsed() < Duration::from_millis(500), "query waited for the scheduled scan");
         assert_eq!(pending.matches.len(), 1, "the previous index is served while the scan runs");
         wait_until(&indexer, &root, true);
@@ -733,7 +741,7 @@ mod tests {
         *gate.0.lock().unwrap() = true;
         gate.1.notify_one();
         wait_until(&indexer, &root, false);
-        let found = indexer.search_classpath_text(&root, &query("new"), 10, || Some(vec![new.clone()])).unwrap();
+        let found = indexer.search_classpath_text(&root, &query("new"), 10).unwrap();
         assert_eq!(found.matches.len(), 1);
         let _ = new;
     }
@@ -751,13 +759,13 @@ mod tests {
         a_new.stamp = "999999:1".into();
         indexer.refresh_artifacts(&root, &[a_new]).unwrap();
         wait_until(&indexer, &root, false);
-        let hits = indexer.search_classpath_text(&root, &query("beta"), 10, || None).unwrap();
+        let hits = indexer.search_classpath_text(&root, &query("beta"), 10).unwrap();
         assert!(hits.matches.is_empty(), "b is deleted with a changed: its entries are removed");
 
         // A new b with the original stamp must be read again; its text is still found.
         indexer.refresh_artifacts(&root, &[a.clone(), b.clone()]).unwrap();
         wait_until(&indexer, &root, false);
-        let hits = indexer.search_classpath_text(&root, &query("beta"), 10, || None).unwrap();
+        let hits = indexer.search_classpath_text(&root, &query("beta"), 10).unwrap();
         assert_eq!(hits.matches.len(), 1);
     }
 
@@ -770,14 +778,13 @@ mod tests {
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
         indexer.refresh_artifacts(&root, std::slice::from_ref(&artifact)).unwrap();
         wait_until(&indexer, &root, false);
-        let many = indexer.search_classpath_text(&root, &query("order"), 10, || None).unwrap();
+        let many = indexer.search_classpath_text(&root, &query("order"), 10).unwrap();
         assert_eq!(many.matches.len(), 2, "both matches on one line are returned");
         let whole = indexer
             .search_classpath_text(
                 &root,
                 &TextQuery { pattern: "order".into(), whole_word: true, ..TextQuery::default() },
                 10,
-                || None,
             )
             .unwrap();
         assert_eq!(whole.matches.len(), 2);
@@ -786,7 +793,6 @@ mod tests {
                 &root,
                 &TextQuery { pattern: "mount".into(), whole_word: true, ..TextQuery::default() },
                 10,
-                || None,
             )
             .unwrap();
         assert!(prefix.matches.is_empty(), "whole_word does not match a prefix");
@@ -802,7 +808,7 @@ mod tests {
         let indexer = LibraryIndexer::new(root.join(".cache/plugins"));
         indexer.refresh_artifacts(&root, &[artifact]).unwrap();
         wait_until(&indexer, &root, false);
-        let hits = indexer.search_classpath_text(&root, &query("needle"), 10, || None).unwrap();
+        let hits = indexer.search_classpath_text(&root, &query("needle"), 10).unwrap();
         assert_eq!(hits.matches.len(), 1);
         assert_eq!(hits.matches[0].location.range.start.col, 5000);
         assert!(hits.matches[0].line.chars().count() <= 4096, "preview is clipped");
@@ -850,7 +856,7 @@ mod fix_round_two_tests {
         }
         let second = LibraryIndexer::new(cache);
         let started = Instant::now();
-        let found = second.search_classpath_text(&root, &query("cached"), 10, || None).unwrap();
+        let found = second.search_classpath_text(&root, &query("cached"), 10).unwrap();
         assert!(found.matches.is_empty(), "a never-loaded project returns empty immediately");
         assert!(started.elapsed() < Duration::from_millis(500), "first query waited for disk I/O");
     }
@@ -876,11 +882,11 @@ mod fix_round_two_tests {
             assert!(Instant::now() < until, "refresh did not finish within 10s");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let old = indexer.search_classpath_text(&root, &query("beta-old"), 10, || None).unwrap();
+        let old = indexer.search_classpath_text(&root, &query("beta-old"), 10).unwrap();
         assert!(old.matches.is_empty());
-        let new = indexer.search_classpath_text(&root, &query("beta-new"), 10, || None).unwrap();
+        let new = indexer.search_classpath_text(&root, &query("beta-new"), 10).unwrap();
         assert_eq!(new.matches.len(), 1);
-        let reused = indexer.search_classpath_text(&root, &query("alpha"), 10, || None).unwrap();
+        let reused = indexer.search_classpath_text(&root, &query("alpha"), 10).unwrap();
         assert_eq!(reused.matches.len(), 1, "unchanged a.jar is reused, not re-read");
     }
 
@@ -903,12 +909,11 @@ mod fix_round_two_tests {
                     &root,
                     &TextQuery { pattern: "[".into(), regex: true, ..TextQuery::default() },
                     10,
-                    || None
                 )
                 .is_err()
         );
         let regex = TextQuery { pattern: "(?i)foo".into(), regex: true, whole_word: true, ..TextQuery::default() };
-        let hits = indexer.search_classpath_text(&root, &regex, 10, || None).unwrap();
+        let hits = indexer.search_classpath_text(&root, &regex, 10).unwrap();
         assert_eq!(hits.matches.len(), 2, "inline flags still work with whole_word");
     }
 
@@ -931,7 +936,7 @@ mod fix_round_two_tests {
             assert!(Instant::now() < until, "refresh did not finish within 10s");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let hits = indexer.search_classpath_text(&root, &query("gone"), 10, || None).unwrap();
+        let hits = indexer.search_classpath_text(&root, &query("gone"), 10).unwrap();
         assert!(hits.matches.is_empty());
     }
 }
@@ -998,7 +1003,7 @@ mod fix_round_two_more_tests {
         indexer.refresh_artifacts(&root, &[artifact]).unwrap();
         idle(&indexer, &root);
         let found = indexer
-            .search_classpath_text(&root, &TextQuery { pattern: "needle".into(), ..TextQuery::default() }, 1, || None)
+            .search_classpath_text(&root, &TextQuery { pattern: "needle".into(), ..TextQuery::default() }, 1)
             .unwrap();
         assert!(found.limit_hit, "a one-match limit over two matches reports limit_hit");
     }
@@ -1049,11 +1054,11 @@ mod fix_round_three_tests {
             case_sensitive: true,
             ..TextQuery::default()
         };
-        let hits = indexer.search_classpath_text(&root, &case(r"(?:foo|bar)", true), 10, || None).unwrap();
+        let hits = indexer.search_classpath_text(&root, &case(r"(?:foo|bar)", true), 10).unwrap();
         assert_eq!(hits.matches.len(), 2, "non-capturing group is wrapped as a whole");
-        let hits = indexer.search_classpath_text(&root, &case(r"(?i:foo)", true), 10, || None).unwrap();
+        let hits = indexer.search_classpath_text(&root, &case(r"(?i:foo)", true), 10).unwrap();
         assert_eq!(hits.matches.len(), 1, "scoped flag group is wrapped as a whole");
-        let hits = indexer.search_classpath_text(&root, &case("(?i)foo", true), 10, || None).unwrap();
+        let hits = indexer.search_classpath_text(&root, &case("(?i)foo", true), 10).unwrap();
         assert_eq!(hits.matches.len(), 1, "flag-only prefix is hoisted and remains case-insensitive");
     }
 }
@@ -1106,11 +1111,11 @@ mod fix_round_four_tests {
         let b_changed = jar(tmp.path(), "b.jar", &[("b.xml", "<mapper namespace=\"beta-new\"/>")]);
         indexer.refresh_artifacts(&root, &[a, b_changed]).unwrap();
         idle(&indexer, &root);
-        let reused = indexer.search_classpath_text(&root, &query("alpha"), 10, || None).unwrap();
+        let reused = indexer.search_classpath_text(&root, &query("alpha"), 10).unwrap();
         assert_eq!(reused.matches.len(), 1, "unchanged a.jar text is reused without rereading its file");
-        let changed = indexer.search_classpath_text(&root, &query("beta-new"), 10, || None).unwrap();
+        let changed = indexer.search_classpath_text(&root, &query("beta-new"), 10).unwrap();
         assert_eq!(changed.matches.len(), 1, "the changed jar's new text is indexed");
-        let old = indexer.search_classpath_text(&root, &query("namespace=\"beta\""), 10, || None).unwrap();
+        let old = indexer.search_classpath_text(&root, &query("namespace=\"beta\""), 10).unwrap();
         assert!(old.matches.is_empty(), "the changed jar's old text is gone");
     }
 
@@ -1131,7 +1136,7 @@ mod fix_round_four_tests {
         let second = LibraryIndexer::new(cache);
         second.refresh_artifacts(&root, &[artifact]).unwrap();
         idle(&second, &root);
-        let hits = second.search_classpath_text(&root, &query("restart"), 10, || None).unwrap();
+        let hits = second.search_classpath_text(&root, &query("restart"), 10).unwrap();
         assert_eq!(hits.matches.len(), 1, "cached XML resolves after the jar is removed");
     }
 
@@ -1145,7 +1150,7 @@ mod fix_round_four_tests {
         for i in 0..5 {
             let root = tmp.path().join(format!("p{i}"));
             fs::create_dir_all(&root).unwrap();
-            indexer.search_classpath_text(&root, &query("none"), 10, || None).unwrap();
+            indexer.search_classpath_text(&root, &query("none"), 10).unwrap();
             roots.push(root);
         }
         assert!(indexer.inner.read().projects.len() <= MAX_PROJECTS, "LRU bounds even unloaded projects");

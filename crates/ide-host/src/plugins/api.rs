@@ -3430,9 +3430,20 @@ impl HostApi for PluginApi {
         if !workspace.trusted(root) {
             return Err(HostError::Denied("project is not trusted".into()));
         }
-        self.shared
-            .library_index
-            .search_classpath_text(root, &query, limit, || workspace.dependency_artifacts(root).ok())
+        let found = self.shared.library_index.search_classpath_text(root, &query, limit)?;
+        // Keeping the jars' index fresh needs the project's dependency analysis,
+        // which outlasts the provider call that asked: do it in the background,
+        // once a minute per project.
+        if self.shared.library_index.take_refresh_slot(root) {
+            let index = self.shared.library_index.clone();
+            let root = root.to_path_buf();
+            let _ = std::thread::Builder::new().name("plugin-library-refresh".into()).spawn(move || {
+                if let Ok(artifacts) = workspace.dependency_artifacts(&root) {
+                    let _ = index.refresh_artifacts(&root, &artifacts);
+                }
+            });
+        }
+        Ok(found)
     }
 
     fn dependency_artifacts(&self, root: &Path) -> Result<Vec<ide_plugin::BuildArtifact>, HostError> {
