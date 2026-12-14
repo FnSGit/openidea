@@ -1125,7 +1125,6 @@ impl Navigator {
         // A class of a dependency jar is mapped by an XML in that jar: the
         // host's index of the jars' text answers, where the file system holds
         // no such file. The pattern is the escaped name, so a match is the
-        // namespace itself; its range is where the target lands.
         // namespace itself; its range is where the target lands. An XML of
         // the project itself already answers, and the index is not asked
         // then: its first query in a session loads the jar index.
