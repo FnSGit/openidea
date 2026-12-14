@@ -8757,7 +8757,12 @@ fn the_build_grant_needs_api_1_10() {
     let pkg = tmp.path().join("build-graph");
     copy_dir(&sample("build-graph"), &pkg);
     let manifest = std::fs::read_to_string(pkg.join("plugin.toml")).unwrap();
-    std::fs::write(pkg.join("plugin.toml"), manifest.replace("\"^1.20\"", "\"^1.9\"")).unwrap();
+    // Whatever the fixture's engines say, aim below the grant's version.
+    let engines = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("engines.openidea = "))
+        .expect("the fixture declares the API it needs");
+    std::fs::write(pkg.join("plugin.toml"), manifest.replace(engines, "\"^1.9\"")).unwrap();
     let err = f.host.install_from_dir(&pkg, &Consent::all()).unwrap_err();
     assert!(err.message.contains("new in plugin API 1.10"), "{err:?}");
 }

@@ -26,6 +26,12 @@ mod kotlin;
 
 /// How long a namespace without an XML file is not looked up again.
 const INDEX_TTL: Duration = Duration::from_secs(30);
+/// How long an empty marker answer of one document version is reused: a
+/// dependency jar index loads in the background, so the next ask may answer.
+#[cfg(test)]
+const EMPTY_TTL: Duration = Duration::ZERO;
+#[cfg(not(test))]
+const EMPTY_TTL: Duration = Duration::from_secs(3);
 /// Lookups kept per project before the expired ones are dropped.
 const MAX_INDEXED: usize = 1024;
 /// Other mappers one file's references are looked up in (each is a search).
@@ -62,6 +68,9 @@ struct Markers {
     uses: u64,
     /// The document version they were computed for.
     version: u64,
+    /// When they were computed: an empty answer of a class of a jar may be
+    /// about an index that is still loading, so it does not live long.
+    at: Instant,
     /// The markers.
     markers: Vec<LineMarker>,
 }
@@ -1063,10 +1072,14 @@ impl Navigator {
                 Some((looked, xmls)) if looked.elapsed() < INDEX_TTL => xmls.clone(),
                 _ => {
                     let xmls = Self::namespace_xmls(&project, &fqn);
-                    if self.entity_xmls.len() >= MAX_INDEXED {
-                        self.entity_xmls.retain(|_, (looked, _)| looked.elapsed() < INDEX_TTL);
+                    // An empty answer may come from an index that is still
+                    // loading: only a hit is kept.
+                    if !xmls.is_empty() {
+                        if self.entity_xmls.len() >= MAX_INDEXED {
+                            self.entity_xmls.retain(|_, (looked, _)| looked.elapsed() < INDEX_TTL);
+                        }
+                        self.entity_xmls.insert(key, (Instant::now(), xmls.clone()));
                     }
-                    self.entity_xmls.insert(key, (Instant::now(), xmls.clone()));
                     xmls
                 }
             };
@@ -1835,6 +1848,7 @@ impl Providers for Navigator {
         // version is a new text, so the markers are computed again.
         if let Some(entry) = self.line_markers.get(&doc.path)
             && entry.version == doc.version
+            && (!entry.markers.is_empty() || entry.at.elapsed() < EMPTY_TTL)
         {
             let markers = entry.markers.clone();
             self.uses += 1;
@@ -1860,8 +1874,10 @@ impl Providers for Navigator {
             .collect();
         self.uses += 1;
         let use_id = self.uses;
-        self.line_markers
-            .insert(doc.path.clone(), Markers { uses: use_id, version: doc.version, markers: markers.clone() });
+        self.line_markers.insert(
+            doc.path.clone(),
+            Markers { uses: use_id, version: doc.version, at: Instant::now(), markers: markers.clone() },
+        );
         if self.line_markers.len() > MAX_MARKER_DOCS {
             let oldest = self.line_markers.iter().min_by_key(|(_, entry)| entry.uses).map(|(path, _)| path.clone());
             if let Some(oldest) = oldest {
@@ -3785,6 +3801,25 @@ mod tests {
             "/project/src/main/resources/mapper/UserMapper.xml",
             "the canonical file is the first candidate"
         );
+    }
+
+    /// An empty answer of a class is asked again: the index of the jars may
+    /// load after the first ask.
+    #[test]
+    fn an_entity_asked_again_finds_an_xml_added_meanwhile() {
+        const ENTITY: &str = "package com.acme;\n\n@Data\npublic class Later {\n    private Long id;\n}\n";
+        let host = MockHost::install();
+        host.add_file("src/main/java/com/acme/Later.java", ENTITY);
+        host.add_file("pom.xml", "<project/>");
+        let mut n = Navigator::default();
+        let java = doc("/project/src/main/java/com/acme/Later.java", "java", ENTITY);
+        assert!(n.line_markers(&java).is_empty());
+        host.add_file(
+            "src/main/resources/mapper/LaterMapper.xml",
+            "<mapper namespace=\"com.acme.Later\"><select id=\"a\">x</select></mapper>",
+        );
+        let markers = n.line_markers(&java);
+        assert_eq!(markers.len(), 1, "{markers:?}");
     }
 
     /// An entity class finds every XML whose namespace is its name, also when
