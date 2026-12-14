@@ -1,7 +1,7 @@
 ---
 name: update-dev
 description: >-
-  Sync the OpenIDEA `dev` branch (`blunt/dev`) with upstream `origin/main`, re-port its plugin API
+  Sync the OpenIDEA `dev` branch (`blunt/dev`) with upstream `upstream/main`, re-port its plugin API
   additions, rebuild plugin components, and build + install the Windows dogfood app. Use when the
   user says 更新 dev / 同步上游 / 重走这套流程 / 重新构建 Windows 版 / dogfood 安装, when main moved
   and dev must be merged again, or when the plugin API version conflicts during such a merge.
@@ -9,12 +9,13 @@ description: >-
 
 # Update OpenIDEA `dev` from upstream and rebuild on Windows
 
-Repository: `/home/fengshuai/IDE/openidea` (remotes: `origin` = l0ng-ai/openidea,
-`fork` = FnSGit/openidea). The work branch is `blunt/dev`; its upstream is `origin/main`.
+Repository: `/home/fengshuai/IDE/openidea` (remotes: `origin` = FnSGit/openidea, the fork that hosts
+the work branch, `upstream` = l0ng-ai/openidea). The work branch is `blunt/dev`; its upstream is
+`origin/blunt/dev`, and it merges `upstream/main`.
 Windows checkout: `D:\DevelopSpace\Projects\openidea-dev`; dogfood install:
 `%LOCALAPPDATA%\openidea_dogfood\openidea_dogfood.exe`.
 
-Last completed sync: `cc23bf175` (dev + origin/main at plugin API **1.23**). Treat the version and
+Last completed sync: `cc23bf175` (dev + upstream/main at plugin API **1.23**). Treat the version and
 the dev-only WIT functions below as a snapshot: re-check them before the next merge.
 
 ## 0. Inspect before touching anything
@@ -22,8 +23,8 @@ the dev-only WIT functions below as a snapshot: re-check them before the next me
 ```bash
 cd /home/fengshuai/IDE/openidea
 git status --short
-git fetch origin fork
-git rev-list --left-right --count origin/main...blunt/dev   # behind / ahead
+git fetch origin upstream
+git rev-list --left-right --count upstream/main...blunt/dev   # behind / ahead
 git log -1 --oneline blunt/dev
 ```
 
@@ -38,24 +39,24 @@ merging happens in a linked worktree, where every command runs:
 ```bash
 git worktree add -b update/dev-<date> /home/fengshuai/IDE/openidea-dev-merge blunt/dev
 cd /home/fengshuai/IDE/openidea-dev-merge
-git merge origin/main
+git merge upstream/main
 ```
 
 The local `blunt/dev` cannot be moved by the agent afterwards (guard refuses moving the branch the
-main checkout has checked out). Finish by pushing `fork/blunt/dev`; tell the user to run
-`git fetch fork && git merge --ff-only fork/blunt/dev` in their own shell.
+main checkout has checked out). Finish by pushing `origin/blunt/dev`; tell the user to run
+`git fetch origin && git merge --ff-only origin/blunt/dev` in their own shell.
 
 ## 2. Resolve conflicts by category
 
 Expect ~200 conflicts. Classify with
 `git status --porcelain | awk '$1=="UU"{print $2}'`:
 
-| Paths | Resolution |
-|---|---|
-| `wit/*.wit`, `sdk/rust/openidea-plugin/wit/*.wit` | `git checkout --theirs -- <paths>` (main's newer package), then re-apply dev's own WIT additions by hand |
-| `**/plugin.wasm`, `**/plugin.wasm.sources` | `git checkout --theirs -- <paths>`; rebuilt in step 3 anyway |
-| `crates/`, `sdk/rust/openidea-plugin/src/`, docs | Take main's file, then re-apply dev's hunks (next paragraph) |
-| `plugins/official/mybatis/*` | Semantic merge: dev's `src/lib.rs` is the newer implementation (jar navigation); main added `src/kotlin.rs` + Kotlin support. Keep both. |
+| Paths                                             | Resolution                                                                                                                               |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `wit/*.wit`, `sdk/rust/openidea-plugin/wit/*.wit` | `git checkout --theirs -- <paths>` (main's newer package), then re-apply dev's own WIT additions by hand                                 |
+| `**/plugin.wasm`, `**/plugin.wasm.sources`        | `git checkout --theirs -- <paths>`; rebuilt in step 3 anyway                                                                             |
+| `crates/`, `sdk/rust/openidea-plugin/src/`, docs  | Take main's file, then re-apply dev's hunks (next paragraph)                                                                             |
+| `plugins/official/mybatis/*`                      | Semantic merge: dev's `src/lib.rs` is the newer implementation (jar navigation); main added `src/kotlin.rs` + Kotlin support. Keep both. |
 
 For a conflicted source file, reconstruct dev's side of the merge:
 
@@ -133,7 +134,7 @@ with new lints; judge warnings in the files you touched, not the exit code.
 ```bash
 git add -A
 git commit --no-verify -F -   # message: merge + API renumber + rebuild
-git push fork HEAD:blunt/dev
+git push origin HEAD:blunt/dev
 ```
 
 `--no-verify` is needed when the pre-commit hook's `pnpm install` hits a 404 on the local Nexus
